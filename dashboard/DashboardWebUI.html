@@ -312,209 +312,108 @@
     </div>
 
     <script>
-        // ============= WebSocket Connection =============
-        const ws = new WebSocket(`ws://${location.host}/ws`);
-        const wsReady = document.getElementById('connStatus');
-        const connectInfo = document.getElementById('connectInfo');
+const WS_URL = 'ws://192.168.4.1:9000/';
+const connStatus = document.getElementById('connStatus');
+const consoleOutput = document.getElementById('consoleOutput');
+let ws, hb;
 
-        ws.onopen = () => {
-            connStatus.textContent = "WEBSOCKET CONNECTED";
-            connStatus.style.background = "#00E676";
-            connStatus.style.color = "#07090F";
-        };
+function setStatus(t, c) { connStatus.textContent = t; connStatus.style.background = c; connStatus.style.color = '#07090F'; }
 
-        ws.onclose = () => {
-            connStatus.textContent = "DISCONNECTED";
-            connStatus.style.background = "#FF3B5C";
-            connStatus.style.color = "#07090F";
-        };
-
-        ws.onmessage = (event) => {
-            const data = event.data;
-            if (!data) return;
-
-            // Try to parse as JSON (telemetry data)
-            try {
-                const d = JSON.parse(data);
-
-                // Update IR bars (if present)
-                if (d.tel && d.tel.ir && Array.isArray(d.tel.ir)) {
-                    updateIRBars(d.tel.ir);
-                }
-
-                // Update IMU (if present)
-                if (d.tel && d.tel.yaw !== undefined) {
-                    updateIMU(d.tel.yaw, d.tel.rz || 0);
-                }
-
-                // Update charts (if present)
-                if (d.tel && d.tel.err !== undefined) {
-                    updateCharts(d.tel.err, d.tel.steer || 0, d.tel.pwmL || 0, d.tel.pwmR || 0);
-                }
-
-                // Log messages
-                if (d.log) {
-                    addConsoleLog(d.log);
-                }
-
-                // Status update
-                if (d.status) {
-                    addConsoleLog(d.status);
-                }
-            }
-            catch (e) {
-                // Not JSON - treat as command response
-                addConsoleLog(data);
-            }
-        };
-
-        // ============= IR Bar Update =============
-        function updateIRBars(irValues) {
-            const grid = document.getElementById('irGrid');
-            if (!grid) return;
-
-            // Clear existing bars
-            grid.innerHTML = '';
-
-            // Create 16 bars
-            for (let i = 0; i < 16; i++) {
-                const bar = document.createElement('div');
-                bar.className = 'ir-bar';
-                // Normalize: map value (0-1023) to percentage (4-100)
-                const val = irValues[i] || 0;
-                const percent = Math.max(4, Math.min(100, Math.round((val / 1023) * 100)));
-                bar.style.height = percent + '%';
-                bar.title = `Ch${i}: ${val}`;
-                grid.appendChild(bar);
-            }
+function connect() {
+    ws = new WebSocket(WS_URL);
+    ws.onopen = () => { setStatus('WEBSOCKET CONNECTED', '#00E676'); clearInterval(hb); hb = setInterval(() => ws.readyState === 1 && ws.send('ping'), 200); };
+    ws.onclose = () => { setStatus('DISCONNECTED', '#FF3B5C'); clearInterval(hb); setTimeout(connect, 2000); };
+    ws.onmessage = (e) => {
+        let d = null;
+        try { d = JSON.parse(e.data); } catch (_) {}
+        if (!d || typeof d !== 'object') { addConsoleLog(e.data); return; }
+        const t = d.tel;
+        if (t) {
+            if (Array.isArray(t.ir)) updateIRBars(t.ir);
+            if (t.yaw !== undefined) updateIMU(t.yaw, t.rz || 0);
+            if (t.err !== undefined) updateCharts(t.err, t.str || 0, t.pL || 0, t.pR || 0);
         }
+        if (d.log) addConsoleLog(d.log);
+        if (d.status) addConsoleLog(d.status);
+    };
+}
 
-        // ============= IMU Update =============
-        function updateIMU(yawDeg, rateDps) {
-            const needle = document.getElementById('yawNeedle');
-            const yawVal = document.getElementById('yawValue');
-            const rateVal = document.getElementById('rateValue');
+// ---- IR bars: build once, update heights ----
+const irGrid = document.getElementById('irGrid');
+irGrid.innerHTML = '';
+const irBars = [];
+for (let i = 0; i < 16; i++) { const b = document.createElement('div'); b.className = 'ir-bar'; irGrid.appendChild(b); irBars.push(b); }
+function updateIRBars(v) {
+    for (let i = 0; i < 16; i++) {
+        const x = v[i] || 0;
+        irBars[i].style.height = Math.max(4, Math.min(100, Math.round(x / 1023 * 100))) + '%';
+        irBars[i].title = 'Ch' + i + ': ' + x;
+    }
+}
 
-            if (needle && yawVal) {
-                // Map yaw (-180 to 180) to needle rotation (-90 to 90 deg approx)
-                const rotation = yawDeg;
-                needle.style.transform = `rotate(${rotation}deg)`;
-                yawVal.textContent = yawDeg.toFixed(1) + '°';
-            }
-            if (rateVal && rateDps !== undefined) {
-                rateVal.textContent = rateDps.toFixed(1) + ' dps';
-            }
-        }
+// ---- IMU ----
+function updateIMU(yaw, rate) {
+    document.getElementById('yawNeedle').style.transform = 'rotate(' + yaw + 'deg)';
+    document.getElementById('yawValue').textContent = yaw.toFixed(1) + '\u00b0';
+    document.getElementById('rateValue').textContent = rate.toFixed(1) + ' dps';
+}
 
-        // ============= Charts Update =============
-        const chartData = {
-            err: [], steer: [], pwmL: [], pwmR: [],
-            maxPoints: 50
-        };
+// ---- Charts ----
+const MAXP = 100;
+const series = { err: [], str: [], pL: [], pR: [] };
+function drawChart(id, data, range, color) {
+    const c = document.getElementById(id); if (!c) return;
+    const ctx = c.getContext('2d'), w = c.width, h = c.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.strokeStyle = 'rgba(255,255,255,0.15)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+    data.forEach((v, i) => {
+        const x = i * w / (MAXP - 1), y = h / 2 - Math.max(-1, Math.min(1, v / range)) * (h / 2 - 2);
+        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.stroke();
+}
+function updateCharts(err, str, pL, pR) {
+    const vals = { err, str, pL, pR };
+    for (const k in vals) { series[k].push(vals[k]); if (series[k].length > MAXP) series[k].shift(); }
+    drawChart('cErr', series.err, 7500, '#00E5FF');
+    drawChart('cPwmL', series.pL, 255, '#00E676');
+    drawChart('cPwmR', series.pR, 255, '#FFB300');
+    drawChart('cSteer', series.str, 255, '#FF3B5C');
+}
 
-        function updateCharts(err, steer, pwmL, pwmR) {
-            // Add new points
-            chartData.err.push(err);
-            chartData.steer.push(steer);
-            chartData.pwmL.push(pwmL);
-            chartData.pwmR.push(pwmR);
+// ---- Console (rate-limited) ----
+let lastLog = 0;
+function addConsoleLog(msg) {
+    const now = Date.now();
+    if (now - lastLog < 30) return;
+    lastLog = now;
+    const div = document.createElement('div');
+    div.textContent = msg;
+    div.style.cssText = 'color:#A9B7D0;font-family:monospace;font-size:0.8rem';
+    consoleOutput.insertBefore(div, consoleOutput.firstChild);
+    while (consoleOutput.children.length > 10) consoleOutput.removeChild(consoleOutput.lastChild);
+}
 
-            // Keep only max points
-            if (chartData.err.length > chartData.maxPoints) {
-                chartData.err.shift();
-                chartData.steer.shift();
-                chartData.pwmL.shift();
-                chartData.pwmR.shift();
-            }
+// ---- Commands ----
+function sendCmd(cmd) {
+    if (ws && ws.readyState === 1) { ws.send(cmd); addConsoleLog('> ' + cmd); }
+    else addConsoleLog('ERROR: WebSocket not connected');
+}
+function executeCmd() {
+    const i = document.getElementById('cmdInput'), v = i.value.trim();
+    if (v) { sendCmd(v); i.value = ''; }
+}
+let sliderTimer;
+function updateSlider(p, v) {
+    const el = document.getElementById(p + 'Value');
+    if (el) el.textContent = parseFloat(v).toFixed(p === 'base' ? 0 : 4);
+    clearTimeout(sliderTimer);
+    sliderTimer = setTimeout(() => sendCmd('set ' + p + ' ' + v), 100);  // debounce
+}
 
-            // Render error chart
-            const cErr = document.getElementById('cErr');
-            if (cErr && cErr.getContext) {
-                const ctx = cErr.getContext('2d');
-                ctx.clearRect(0, 0, cErr.width, cErr.height);
-                ctx.strokeStyle = '#00E5FF';
-                ctx.lineWidth = 2;
-                ctx.beginPath();
-
-                if (chartData.err.length > 1) {
-                    ctx.moveTo(0, cErr.height - (chartData.err[0] / 7500) * cErr.height + cErr.height/2);
-                    for (let i = 1; i < chartData.err.length; i++) {
-                        const y = cErr.height - (chartData.err[i] / 7500) * cErr.height + cErr.height/2;
-                        ctx.lineTo(i, y);
-                    }
-                }
-                ctx.stroke();
-            }
-
-            // Render PWM L chart
-            const cPwmL = document.getElementById('cPwmL');
-            if (cPwmL && cPwmL.getContext) {
-                const ctx = cPwmL.getContext('2d');
-                ctx.clearRect(0, 0, cPwmL.width, cPwmL.height);
-                ctx.strokeStyle = '#00E676';
-                ctx.lineWidth = 2;
-                ctx.beginPath();
-
-                if (chartData.pwmL.length > 1) {
-                    ctx.moveTo(0, cPwmL.height/2);
-                    for (let i = 1; i < chartData.pwmL.length; i++) {
-                        ctx.lineTo(i, cPwmL.height/2);
-                    }
-                }
-                ctx.stroke();
-            }
-        }
-
-        // ============= Console Output =============
-        const consoleOutput = document.getElementById('consoleOutput');
-
-        function addConsoleLog(msg) {
-            const div = document.createElement('div');
-            div.textContent = msg;
-            div.style.color = '#A9B7D0';
-            div.style.fontFamily = 'monospace';
-            div.style.fontSize = '0.8rem';
-            consoleOutput.insertBefore(div, consoleOutput.firstChild);
-
-            // Keep only last 10 lines
-            while (consoleOutput.children.length > 10) {
-                consoleOutput.removeChild(consoleOutput.lastChild);
-            }
-            consoleOutput.scrollTop = 0;
-        }
-
-        // ============= Command Execution =============
-        function sendCmd(cmd) {
-            if (ws.readyState === WebSocket.OPEN) {
-                ws.send(cmd);
-                addConsoleLog(`> ${cmd}`);
-            } else {
-                addConsoleLog("ERROR: WebSocket not connected");
-            }
-        }
-
-        function executeCmd() {
-            const input = document.getElementById('cmdInput');
-            const val = input.value.trim();
-            if (val) {
-                sendCmd(val);
-                input.value = '';
-            }
-        }
-
-        // ============= Slider Update =============
-        function updateSlider(param, value) {
-            const numId = document.getElementById(param + 'Value');
-            if (numId) numId.textContent = parseFloat(value).toFixed(4);
-
-            // Send to server
-            sendCmd(`set ${param} ${value}`);
-        }
-
-        // Initialize on load
-        setTimeout(() => {
-            addConsoleLog("Dashboard loading... connecting to WebSocket...");
-        }, 100);
-    </script>
+connect();
+</script>
 </body>
 </html>

@@ -1,158 +1,55 @@
-//
-// ProjectX Standalone Dashboard Web Server
-// Fully self-contained - all code in claude folder only
-// No dependencies on outer project files
-//
-
+// Standalone MOCK telemetry server - test DashboardWebUI.html without robot hardware.
+// Flash alone (own sketch folder). Same AP, port and JSON format as the real firmware.
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebSocketsServer.h>
-#include <TelnetServer.h>
 
-// ==================== CONFIGURATION (All in one place) ====================
+WebSocketsServer webSocket(9000);
+float Kp = 0.025f, Ki = 0.0f, Kd = 0.18f;
+int basePwm = 115;
+bool armed = false;
 
-// Wi-Fi Access Point credentials
-const char* ap_ssid = "LMS_PROJECTX_AP";
-const char* ap_password = "projectx123";
-
-// Web Socket server port (telemetry UDP emulation)
-const uint16_t webSocket_port = 9000;
-
-// Telnet server port (CLI commands)
-const uint16_t telnet_port = 23;
-
-// ==================== GLOBAL OBJECTS ====================
-
-// WebSocket server for real-time telemetry data
-WebSocketsServer webSocket = WebSocketsServer(webSocket_port);
-
-// Telnet server for CLI command interface
-TelnetServer telnetServer = TelnetServer(telnet_port);
-
-// WebSocket client tracking
-WebSocketsClient* telemetry_clients[4] = {NULL, NULL, NULL, NULL};
-uint8_t client_count = 0;
-
-// ==================== BACKEND COMMAND HANDLER ====================
-
-// Forward declaration - implemented in TestComponents.cpp
-void handleDashboardCommand(const char* cmd);
-void broadcastTelemetry(float err, float steer, int pwmL, int pwmR, float yaw, float rateZ, const char* path);
-
-// ==================== WEB SOCKET EVENT HANDLER ====================
-
-void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
-    switch (type) {
-        case WStype_TEXT:
-            // Handle incoming text commands from web dashboard
-            {
-                String cmd = String((char*)payload);
-                cmd.trim();
-                cmd.toLowerCase();
-
-                // Process command through test components
-                handleDashboardCommand(cmd.c_str());
-
-                // Send confirmation
-                webSocket.sendTXT(num, "[OK] Command received: " + cmd);
-                webSocket.sendTXT(num, "[STATUS] Waiting for telemetry...");
-            }
-            break;
-
-        case WStype_BIN:
-            // Binary payload not used for commands
-            break;
-
-        case WStype_CONNECTED:
-            // New client connected
-            {
-                IPAddress ip = webSocket.remoteIP(num);
-                char msg[64];
-                snprintf(msg, sizeof(msg), "Client connected from %d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
-                webSocket.broadcastTXT(msg);
-
-                // Send initial status
-                webSocket.sendTXT(num, "[INFO] Connected to Dashboard Server");
-                webSocket.sendTXT(num, "[INFO] Access Point: LMS_PROJECTX_AP");
-                webSocket.sendTXT(num, "[INFO] Send commands: start, stop, cal, cim, status");
-            }
-            break;
-
-        case WStype_DISCONNECTED:
-            // Client disconnected
-            webSocket.broadcastTXT("Client disconnected");
-            break;
-    }
+void onEvent(uint8_t num, WStype_t type, uint8_t* p, size_t len) {
+    if (type == WStype_CONNECTED) { webSocket.sendTXT(num, "[INFO] MOCK server connected"); return; }
+    if (type != WStype_TEXT) return;
+    String c = String((char*)p); c.trim(); c.toLowerCase();
+    if (c == "ping") return;
+    char r[64];
+    if (c == "start") { armed = true; strcpy(r, "[OK] System ARMED"); }
+    else if (c == "stop") { armed = false; strcpy(r, "[HALT] EMERGENCY STOP"); }
+    else if (c == "cal" || c == "cim") strcpy(r, "[OK] (mock) calibration done");
+    else if (c == "status") snprintf(r, sizeof(r), "[STATUS] Armed:%d Base:%d (mock)", armed, basePwm);
+    else if (c.startsWith("set kp ")) { Kp = c.substring(7).toFloat(); snprintf(r, sizeof(r), "[OK] Kp=%.4f", Kp); }
+    else if (c.startsWith("set ki ")) { Ki = c.substring(7).toFloat(); snprintf(r, sizeof(r), "[OK] Ki=%.4f", Ki); }
+    else if (c.startsWith("set kd ")) { Kd = c.substring(7).toFloat(); snprintf(r, sizeof(r), "[OK] Kd=%.4f", Kd); }
+    else if (c.startsWith("set base ")) { basePwm = c.substring(9).toInt(); snprintf(r, sizeof(r), "[OK] Base=%d", basePwm); }
+    else strcpy(r, "[ERR] Unknown cmd");
+    webSocket.broadcastTXT(r);
 }
 
-// ==================== TELNET EVENT HANDLER ====================
-
-void onTelnetEvent() {
-    while (telnetServer.available()) {
-        TelnetServerClient client = telnetServer.available();
-
-        if (client.connected()) {
-            // Read incoming line
-            String line = client.readStringUntil('\n');
-            line.trim();
-
-            if (line.length() > 0) {
-                // Broadcast to all WebSocket clients
-                char msg[128];
-                snprintf(msg, sizeof(msg), "Telnet: %s", line.c_str());
-
-                for (uint8_t i = 0; i < client_count; i++) {
-                    if (telemetry_clients[i] && telemetry_clients[i]->connected()) {
-                        telemetry_clients[i]->send(msg);
-                    }
-                }
-            }
-
-            // Stop client after reading one line (simple implementation)
-            client.stop();
-        }
-    }
-}
-
-// ==================== SETUP ====================
-
-void setupDashboardServer() {
-    // Initialize Wi-Fi Access Point (standalone - no outer dependencies)
+void setup() {
     WiFi.mode(WIFI_AP);
-    WiFi.softAP(ap_ssid, ap_password);
-
-    // Delay for AP to stabilize
-    delay(500);
-
-    // Initialize Web Socket Server
+    WiFi.softAP("LMS_PROJECTX_AP", "projectx123");
     webSocket.begin();
-    webSocket.onEvent(onWebSocketEvent);
-
-    // Initialize Telnet Server
-    telnetServer.begin();
-    telnetServer.setNoDelay(true);
-
-    // Simple client tracking for telnet->ws forwarding
-    for (uint8_t i = 0; i < 4; i++) {
-        telemetry_clients[i] = webSocket.clients[i];
-    }
-    client_count = webSocket.clientsConnected();
-
-    // === LOG STARTUP INFO (Self-contained, no outer references) ===
-
-    // Note: In a full implementation, would use Serial.print
-    // But keeping self-contained per requirements
+    webSocket.onEvent(onEvent);
 }
 
-// ==================== MAIN LOOP ====================
-
-void loopDashboardServer() {
-    // WebSocket loop (must call regularly)
+void loop() {
     webSocket.loop();
-
-    // Telnet handling
-    onTelnetEvent();
-
-    // Could add telemetry broadcasting here if needed
-    // e.g., send sensor data to web dashboard via WebSocket
+    static unsigned long last = 0;
+    if (millis() - last < 50) return;
+    last = millis();
+    float t = millis() / 1000.0f;
+    float err = 3000 * sinf(t);
+    float steer = constrain(Kp * err, -255.0f, 255.0f);
+    int pL = armed ? constrain((int)(basePwm + steer), -255, 255) : 0;
+    int pR = armed ? constrain((int)(basePwm - steer), -255, 255) : 0;
+    char j[512];
+    int n = snprintf(j, sizeof(j), "{\"tel\":{\"err\":%.1f,\"str\":%.1f,\"pL\":%d,\"pR\":%d,\"yaw\":%.2f,\"rz\":%.1f,\"ir\":[",
+                     err, steer, pL, pR, 30 * sinf(t / 2), 15 * cosf(t / 2));
+    for (int i = 0; i < 16; i++) {
+        int v = constrain((int)(1023 - fabsf(i * 1000 - (7500 + err)) / 4), 0, 1023);
+        n += snprintf(j + n, sizeof(j) - n, "%d%s", v, i < 15 ? "," : "]}}");
+    }
+    webSocket.broadcastTXT(j);
 }
