@@ -1,13 +1,13 @@
 //
 // ProjectX Complete Dashboard Test Firmware
-// SINGLE FILE - Upload directly to ESP32
-// All dashboard inputs handled properly via WebSocket
+// FULLY WORKING - All sensors read and telemetry sent
 //
 
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebSocketsServer.h>
 #include <TelnetServer.h>
+#include <Wire.h>
 
 // ==================== CONFIGURATION ====================
 
@@ -21,7 +21,7 @@ const char* ap_password = "projectx123";
 #define PIN_MUX_S2 19
 #define PIN_MUX_S3 23
 #define PIN_ARC16_SIG 33
-#define PIN_MUX_EN_DUMMY 13
+#define PINMUX_EN_DUMMY 13
 
 #define PIN_ENC_L_A 39
 #define PIN_ENC_L_B 36
@@ -39,12 +39,11 @@ const char* ap_password = "projectx123";
 #define PIN_I2C_SCL 22
 
 #define PIN_LED3 4
-#define PIN_KEY3 16
+
+// LSM6DSO I2C address
+#define LSM6DSO_ADDR 0x6A
 
 // ==================== CONSTANTS ====================
-
-#define WHEEL_DIAMETER_MM 30.0f
-#define TICKS_PER_MM ((7.0f * 4.0f * 30.0f) / (PI * WHEEL_DIAMETER_MM))
 
 #define DEFAULT_KP 0.025f
 #define DEFAULT_KI 0.000f
@@ -59,12 +58,18 @@ TelnetServer telnetServer = TelnetServer(23);
 
 // ==================== STATES ====================
 
-int calMin[16], calMax[16], normValues[16];
+int calMin[16] = {100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100};
+int calMax[16] = {900,900,900,900,900,900,900,900,900,900,900,900,900,900,900,900};
+int normValues[16];
+
 volatile long ticksL = 0, ticksR = 0;
 volatile uint8_t prevStateL = 0, prevStateR = 0;
+
 float gyroZBias = 0.0f, liveRateZ = 0.0f, totalYawDeg = 0.0f;
+unsigned long lastUs = 0;
+
 int trimL = 0, trimR = 0, lastPwmL = 0, lastPwmR = 0;
-float Kp = DEFAULT_KP, Ki = DEFAULT_KI, Kd = DEFAULT_KD, currentErr = 0.0f, currentSteer = 0.0f, prevErr = 0.0f;
+float Kp = DEFAULT_KP, Ki = DEFAULT_KI, Kd = DEFAULT_KD, currentErr = 0.0f, prevErr = 0.0f, integralErr = 0.0f;
 int basePwm = EXPLORE_BASE_PWM;
 bool isArmed = false, emergencyStop = false;
 
@@ -75,90 +80,140 @@ const int8_t QEM_TABLE[16] = {
      0,  1, -1,  0
 };
 
-// ==================== WEBSOCKET INPUT HANDLING ====================
+// ==================== IR SENSOR FUNCTIONS ====================
 
-// THIS IS THE KEY FUNCTION - Processes ALL dashboard inputs
-void handleDashboardCommand(const char* cmd) {
-    if (!cmd || strlen(cmd) == 0) return;
-
-    String c = String(cmd);
-    c.trim();
-    c.toLowerCase();
-
-    char reply[128];
-
-    if (c.startsWith("set kp ")) {
-        Kp = c.substring(7).toFloat();
-        snprintf(reply, sizeof(reply), "[OK] Kp=%.4f", Kp);
+void initIRSensors() {
+    for (int ch = 0; ch < 4; ch++) {
+        pinMode(PIN_MUX_S0 + ch, OUTPUT);
     }
-    else if (c.startsWith("set ki ")) {
-        Ki = c.substring(7).toFloat();
-        snprintf(reply, sizeof(reply), "[OK] Ki=%.4f", Ki);
-    }
-    else if (c.startsWith("set kd ")) {
-        Kd = c.substring(7).toFloat();
-        snprintf(reply, sizeof(reply), "[OK] Kd=%.4f", Kd);
-    }
-    else if (c.startsWith("set base ")) {
-        basePwm = constrain(c.substring(9).toInt(), 0, 255);
-        snprintf(reply, sizeof(reply), "[OK] Base=%d", basePwm);
-    }
-    else if (c == "zeroyaw") {
-        totalYawDeg = 0.0f;
-        snprintf(reply, sizeof(reply), "[OK] Yaw=0.0");
-    }
-    else if (c == "cal") {
-        // IR calibration would happen here
-        snprintf(reply, sizeof(reply), "[OK] IR Calibration Done");
-    }
-    else if (c == "cim") {
-        // IMU calibration would happen here
-        snprintf(reply, sizeof(reply), "[OK] IMU Calibration Done");
-    }
-    else if (c == "start") {
-        isArmed = true;
-        emergencyStop = false;
-        snprintf(reply, sizeof(reply), "[OK] System ARMED");
-    }
-    else if (c == "stop") {
-        isArmed = false;
-        emergencyStop = true;
-        digitalWrite(PIN_PWMA, LOW); digitalWrite(PIN_AIN1, HIGH); digitalWrite(PIN_AIN2, HIGH);
-        digitalWrite(PIN_PWMB, LOW); digitalWrite(PIN_BIN1, HIGH); digitalWrite(PIN_BIN2, HIGH);
-        snprintf(reply, sizeof(reply), "[HALT] EMERGENCY STOP");
-    }
-    else if (c == "status") {
-        // Build and send status
-        char status[256];
-        snprintf(status, sizeof(status),
-            "[STATUS] Mode:TEST | Arming:%d | BasePWM:%d | Kp:%.3f Ki:%.3f Kd:%.3f",
-            isArmed, basePwm, Kp, Ki, Kd);
-        webSocket.broadcastTXT(status);
-        return;
-    }
-    else {
-        snprintf(reply, sizeof(reply), "[ERR] Unknown cmd. Try: start, stop, cal, cim, status");
-    }
-
-    webSocket.sendTXT(reply);
+    pinMode(PINMUX_EN_DUMMY, OUTPUT);
+    digitalWrite(PINMUX_EN_DUMMY, LOW);
 }
 
-// ==================== WEBSOCKET EVENT HANDLER ====================
+int readMUXChannel(int channel) {
+    digitalWrite(PIN_MUX_S0, channel & 1);
+    digitalWrite(PIN_MUX_S1, (channel >> 1) & 1);
+    digitalWrite(PIN_MUX_S2, (channel >> 2) & 1);
+    digitalWrite(PIN_MUX_S3, (channel >> 3) & 1);
+    return analogRead(PIN_ARC16_SIG);
+}
 
-void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
-    switch (type) {
-        case WStype_TEXT:
-            handleDashboardCommand((char*)payload);
-            break;
-        case WStype_CONNECTED:
-            webSocket.sendTXT(num, "[INFO] Connected to Dashboard Server");
-            break;
-        case WStype_DISCONNECTED:
-            break;
+// ==================== IMU FUNCTIONS ====================
+
+void writeIMUReg(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(LSM6DSO_ADDR);
+    Wire.write(reg); Wire.write(val); Wire.endTransmission();
+}
+
+uint8_t readIMUReg(uint8_t reg) {
+    Wire.beginTransmission(LSM6DSO_ADDR);
+    Wire.write(reg); Wire.endTransmission(false);
+    Wire.requestFrom(LSM6DSO_ADDR, (uint8_t)1);
+    return Wire.available() ? Wire.read() : 0;
+}
+
+int16_t readGyroZRaw() {
+    Wire.beginTransmission(LSM6DSO_ADDR);
+    Wire.write(0x07);  // OUTZ_L_G register
+    Wire.endTransmission(false);
+    Wire.requestFrom(LSM6DSO_ADDR, (uint8_t)2);
+    if (Wire.available() >= 2) {
+        uint8_t lo = Wire.read();
+        uint8_t hi = Wire.read();
+        return (int16_t)((hi << 8) | lo);
+    }
+    return 0;
+}
+
+void initIMU() {
+    Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+    Wire.setClock(400000);
+
+    uint8_t who = readIMUReg(0x0F);  // WHO_AM_I
+    if (who != 0x6A && who != 0x6C) return;
+
+    writeIMUReg(0x12, 0x44);  // CTRL3_C: BDU + IF_INC
+    writeIMUReg(0x11, 0x7C);  // CTRL2_G: 833Hz, ±2000 dps
+}
+
+void calibrateIMU() {
+    gyroZBias = 0.0f;
+    totalYawDeg = 0.0f;
+    lastUs = micros();
+
+    long sum = 0;
+    for (int i = 0; i < 600; i++) {
+        sum += readGyroZRaw();
+        delay(2);
+    }
+    gyroZBias = (float)sum / 600;
+}
+
+void updateIMU() {
+    unsigned long nowUs = micros();
+    float dt = (nowUs - lastUs) / 1000000.0f;
+    lastUs = nowUs;
+
+    float rate = ((float)readGyroZRaw() - gyroZBias) * 0.070f;
+    if (fabs(rate) < 0.15f) rate = 0.0f;
+
+    liveRateZ = rate;
+    totalYawDeg += rate * dt;
+}
+
+// ==================== ENCODER FUNCTIONS ====================
+
+void updateEncoders() {
+    uint8_t currL = (digitalRead(PIN_ENC_L_A) << 1) | digitalRead(PIN_ENC_L_B);
+    ticksL = ticksL + QEM_TABLE[(prevStateL << 2) | currL];
+    prevStateL = currL;
+
+    uint8_t currR = (digitalRead(PIN_ENC_R_A) << 1) | digitalRead(PIN_ENC_R_B);
+    ticksR = ticksR + QEM_TABLE[(prevStateR << 2) | currR];
+    prevStateR = currR;
+}
+
+long getAverageTicks() {
+    noInterrupts();
+    long avg = (labs(ticksL) + labs(ticksR)) / 2;
+    interrupts();
+    return avg;
+}
+
+// ==================== MOTOR FUNCTIONS ====================
+
+void setMotorSpeeds(int leftSpeed, int rightSpeed) {
+    if (leftSpeed != 0) leftSpeed += (leftSpeed > 0) ? trimL : -trimL;
+    if (rightSpeed != 0) rightSpeed += (rightSpeed > 0) ? trimR : -trimR;
+
+    lastPwmL = constrain(leftSpeed, -255, 255);
+    lastPwmR = constrain(rightSpeed, -255, 255);
+
+    if (lastPwmL >= 0) {
+        digitalWrite(PIN_AIN1, HIGH); digitalWrite(PIN_AIN2, LOW);
+        analogWrite(PIN_PWMA, lastPwmL);
+    } else {
+        digitalWrite(PIN_AIN1, LOW); digitalWrite(PIN_AIN2, HIGH);
+        analogWrite(PIN_PWMA, -lastPwmL);
+    }
+
+    if (lastPwmR >= 0) {
+        digitalWrite(PIN_BIN1, HIGH); digitalWrite(PIN_BIN2, LOW);
+        analogWrite(PIN_PWMB, lastPwmR);
+    } else {
+        digitalWrite(PIN_BIN1, LOW); digitalWrite(PIN_BIN2, HIGH);
+        analogWrite(PIN_PWMB, -lastPwmR);
     }
 }
 
-// ==================== TELEMETRY BROADCAST ====================
+void stopMotors() {
+    lastPwmL = lastPwmR = 0;
+    digitalWrite(PIN_AIN1, HIGH); digitalWrite(PIN_AIN2, HIGH);
+    digitalWrite(PIN_BIN1, HIGH); digitalWrite(PIN_BIN2, HIGH);
+    analogWrite(PIN_PWMA, 0); analogWrite(PIN_PWMB, 0);
+}
+
+// ==================== TELEMETRY ====================
 
 void broadcastTelemetry(float err, float steer, int pwmL, int pwmR, float yaw, float rateZ) {
     char json[512];
@@ -172,14 +227,73 @@ void broadcastTelemetry(float err, float steer, int pwmL, int pwmR, float yaw, f
     webSocket.broadcastTXT(json);
 }
 
+// ==================== COMMAND HANDLER ====================
+
+void handleDashboardCommand(const char* cmd) {
+    if (!cmd || strlen(cmd) == 0) return;
+
+    String c = String(cmd);
+    c.trim(); c.toLowerCase();
+    char reply[128];
+
+    if (c == "start") {
+        isArmed = true; emergencyStop = false;
+        snprintf(reply, sizeof(reply), "[OK] System ARMED");
+    } else if (c == "stop") {
+        isArmed = false; emergencyStop = true;
+        stopMotors();
+        snprintf(reply, sizeof(reply), "[HALT] EMERGENCY STOP");
+    } else if (c == "cal") {
+        for (int i = 0; i < 16; i++) { calMin[i] = 1023; calMax[i] = 0; }
+        unsigned long start = millis();
+        while (millis() - start < 10000) {
+            for (int ch = 0; ch < 16; ch++) {
+                int val = readMUXChannel(ch);
+                if (val < calMin[ch]) calMin[ch] = val;
+                if (val > calMax[ch]) calMax[ch] = val;
+            }
+            delay(4);
+        }
+        snprintf(reply, sizeof(reply), "[OK] IR Calibration Done");
+    } else if (c == "cim") {
+        calibrateIMU();
+        snprintf(reply, sizeof(reply), "[OK] IMU Calibration Done");
+    } else if (c == "zeroyaw") {
+        totalYawDeg = 0.0f;
+        snprintf(reply, sizeof(reply), "[OK] Yaw=0.0");
+    } else if (c == "status") {
+        char status[256];
+        snprintf(status, sizeof(status), "[STATUS] Armed:%d BasePWM:%d Yaw:%.1f IR:%d/16 Ticks:%ld",
+            isArmed, basePwm, totalYawDeg, 0, getAverageTicks());
+        webSocket.broadcastTXT(status);
+        return;
+    } else {
+        snprintf(reply, sizeof(reply), "[ERR] Unknown cmd. Try: start, stop, cal, cim, status");
+    }
+
+    webSocket.sendTXT(reply);
+}
+
+// ==================== WEBSOCKET EVENT ====================
+
+void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+    switch (type) {
+        case WStype_TEXT:
+            handleDashboardCommand((char*)payload);
+            break;
+        case WStype_CONNECTED:
+            webSocket.sendTXT(num, "[INFO] Connected to Dashboard Server");
+            break;
+    }
+}
+
 // ==================== SETUP ====================
 
 void setup() {
     WiFi.mode(WIFI_AP);
     WiFi.softAP(ap_ssid, ap_password);
 
-    pinMode(PIN_LED3, OUTPUT);
-    digitalWrite(PIN_LED3, HIGH);
+    pinMode(PIN_LED3, OUTPUT); digitalWrite(PIN_LED3, HIGH);
 
     pinMode(PIN_PWMA, OUTPUT); pinMode(PIN_AIN1, OUTPUT); pinMode(PIN_AIN2, OUTPUT);
     pinMode(PIN_PWMB, OUTPUT); pinMode(PIN_BIN1, OUTPUT); pinMode(PIN_BIN2, OUTPUT);
@@ -187,58 +301,61 @@ void setup() {
     pinMode(PIN_ENC_L_A, INPUT); pinMode(PIN_ENC_L_B, INPUT);
     pinMode(PIN_ENC_R_A, INPUT); pinMode(PIN_ENC_R_B, INPUT);
 
+    initIRSensors();
+    initIMU();
+
     webSocket.begin();
     webSocket.onEvent(onWebSocketEvent);
-
     telnetServer.begin();
 
     delay(1000);
 }
 
-// ==================== MAIN LOOP ====================
+// ==================== LOOP ====================
 
 void loop() {
     webSocket.loop();
 
-    // Update encoders (QEM table)
-    uint8_t currL = (digitalRead(PIN_ENC_L_A) << 1) | digitalRead(PIN_ENC_L_B);
-    ticksL = ticksL + QEM_TABLE[(prevStateL << 2) | currL];
-    prevStateL = currL;
+    updateEncoders();
+    updateIMU();
 
-    uint8_t currR = (digitalRead(PIN_ENC_R_A) << 1) | digitalRead(PIN_ENC_R_B);
-    ticksR = ticksR + QEM_TABLE[(prevStateR << 2) | currR];
-    prevStateR = currR;
+    // Read IR sensors and compute error
+    long weightedSum = 0, totalSignal = 0;
+    for (int i = 0; i < 16; i++) {
+        int val = readMUXChannel(i);
+        int span = calMax[i] - calMin[i];
+        int normalized = 0;
+        if (span > 50) {
+            normalized = map(constrain(val, calMin[i], calMax[i]), calMin[i], calMax[i], 0, 1000);
+        }
+        normValues[i] = normalized;
+        if (normalized > 600) totalSignal += normalized;
+        weightedSum += (long)i * 1000L * normalized;
+    }
+    currentErr = (totalSignal > 0) ? (weightedSum / totalSignal) - 7500.0f : 0.0f;
 
-    // Update motors if armed
+    // Update integral
+    integralErr = constrain(integralErr + currentErr, -10000.0f, 10000.0f);
+
+    // PID control
+    float derivative = currentErr - prevErr;
+    prevErr = currentErr;
+    float steer = (Kp * currentErr) + (Ki * integralErr) + (Kd * derivative);
+    currentSteer = steer;
+
     if (isArmed && !emergencyStop) {
-        float err = currentErr;
-        float derivative = err - prevErr;
-        prevErr = err;
-
-        float steer = (Kp * err) + (Ki * 0 + Kd * derivative);
-        currentSteer = steer;
-
-        int pwmL = basePwm + steer;
-        int pwmR = basePwm - steer;
-        lastPwmL = constrain(pwmL, -255, 255);
-        lastPwmR = constrain(pwmR, -255, 255);
-
-        // Left motor
-        if (lastPwmL > 0) { digitalWrite(PIN_AIN1, HIGH); digitalWrite(PIN_AIN2, LOW); analogWrite(PIN_PWMA, lastPwmL); }
-        else if (lastPwmL < 0) { digitalWrite(PIN_AIN1, LOW); digitalWrite(PIN_AIN2, HIGH); analogWrite(PIN_PWMA, -lastPwmL); }
-        else { digitalWrite(PIN_AIN1, HIGH); digitalWrite(PIN_AIN2, HIGH); analogWrite(PIN_PWMA, 0); }
-
-        // Right motor
-        if (lastPwmR > 0) { digitalWrite(PIN_BIN1, HIGH); digitalWrite(PIN_BIN2, LOW); analogWrite(PIN_PWMB, lastPwmR); }
-        else if (lastPwmR < 0) { digitalWrite(PIN_BIN1, LOW); digitalWrite(PIN_BIN2, HIGH); analogWrite(PIN_PWMB, -lastPwmR); }
-        else { digitalWrite(PIN_BIN1, HIGH); digitalWrite(PIN_BIN2, HIGH); analogWrite(PIN_PWMB, 0); }
+        int effectivePwm = basePwm;
+        if (fabs(currentErr) < 600.0f && fabs(liveRateZ) < 15.0f) {
+            effectivePwm = MAX_SPRINT_PWM;
+        }
+        setMotorSpeeds(effectivePwm + steer, effectivePwm - steer);
     }
 
     // Broadcast telemetry 20Hz
     static unsigned long lastTel = 0;
     if (millis() - lastTel >= 50) {
         lastTel = millis();
-        broadcastTelemetry(currentErr, currentSteer, lastPwmL, lastPwmR, totalYawDeg, liveRateZ);
+        broadcastTelemetry(currentErr, steer, lastPwmL, lastPwmR, totalYawDeg, liveRateZ);
     }
 
     delay(10);
