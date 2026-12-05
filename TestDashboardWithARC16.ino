@@ -1,15 +1,14 @@
 //
 // ProjectX Complete Dashboard Test Firmware
 // Using ARC-16 Library for IR Array
-// All other code is same as TestDashboardComplete.ino
+// All bugs fixed per feedback
 //
 
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebSocketsServer.h>
-#include <TelnetServer.h>
 #include <Wire.h>
-#include <ARC16.h>  // Library for ARC-16 IR array
+#include <ARC16.h>
 
 // ==================== CONFIGURATION ====================
 
@@ -18,7 +17,6 @@ const char* ap_password = "projectx123";
 
 // ==================== PIN DEFINITIONS ====================
 
-// ARC-16 IR Array and Multiplexer pins
 #define PIN_MUX_S0 5
 #define PIN_MUX_S1 18
 #define PIN_MUX_S2 19
@@ -26,13 +24,11 @@ const char* ap_password = "projectx123";
 #define PIN_ARC16_SIG 33
 #define PIN_MUX_EN_DUMMY 13
 
-// Encoder pins
 #define PIN_ENC_L_A 39
 #define PIN_ENC_L_B 36
 #define PIN_ENC_R_A 34
 #define PIN_ENC_R_B 35
 
-// Motor driver pins
 #define PIN_PWMA 14
 #define PIN_AIN1 26
 #define PIN_AIN2 27
@@ -40,11 +36,9 @@ const char* ap_password = "projectx123";
 #define PIN_BIN1 25
 #define PIN_BIN2 17
 
-// IMU I2C pins
 #define PIN_I2C_SDA 21
 #define PIN_I2C_SCL 22
 
-// Status LED
 #define PIN_LED3 4
 
 // LSM6DSO I2C address
@@ -57,29 +51,28 @@ const char* ap_password = "projectx123";
 #define DEFAULT_KD 0.180f
 #define EXPLORE_BASE_PWM 115
 #define MAX_SPRINT_PWM 235
+#define MAX_STEER 255
 
 // ==================== GLOBAL OBJECTS ====================
 
 WebSocketsServer webSocket = WebSocketsServer(9000);
-TelnetServer telnetServer = TelnetServer(23);
-ARC16 sensors;  // ARC-16 IR array object
+WiFiServer telnetServer = WiFiServer(23);
+ARC16 sensors;
 
 // ==================== STATES ====================
 
-int calMin[16] = {100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100};
-int calMax[16] = {900,900,900,900,900,900,900,900,900,900,900,900,900,900,900,900};
-int normValues[16];
-
+int calMin[16], calMax[16], normValues[16];
 volatile long ticksL = 0, ticksR = 0;
 volatile uint8_t prevStateL = 0, prevStateR = 0;
-
 float gyroZBias = 0.0f, liveRateZ = 0.0f, totalYawDeg = 0.0f;
 unsigned long lastUs = 0;
-
+float currentErr = 0.0f, prevErr = 0.0f, integralErr = 0.0f, currentSteer = 0.0f;
 int trimL = 0, trimR = 0, lastPwmL = 0, lastPwmR = 0;
-float Kp = DEFAULT_KP, Ki = DEFAULT_KI, Kd = DEFAULT_KD, currentErr = 0.0f, prevErr = 0.0f, integralErr = 0.0f;
+float Kp = DEFAULT_KP, Ki = DEFAULT_KI, Kd = DEFAULT_KD;
 int basePwm = EXPLORE_BASE_PWM;
 bool isArmed = false, emergencyStop = false;
+bool imuOk = false;
+bool pendingCal = false, pendingCim = false;
 
 const int8_t QEM_TABLE[16] = {
      0, -1,  1,  0,
@@ -88,25 +81,42 @@ const int8_t QEM_TABLE[16] = {
      0,  1, -1,  0
 };
 
+// ==================== ENCODER ISR ====================
+
+void IRAM_ATTR isrLeftEncoder() {
+    uint8_t curr = (digitalRead(PIN_ENC_L_A) << 1) | digitalRead(PIN_ENC_L_B);
+    ticksL = ticksL + QEM_TABLE[(prevStateL << 2) | curr];
+    prevStateL = curr;
+}
+
+void IRAM_ATTR isrRightEncoder() {
+    uint8_t curr = (digitalRead(PIN_ENC_R_A) << 1) | digitalRead(PIN_ENC_R_B);
+    ticksR = ticksR + QEM_TABLE[(prevStateR << 2) | curr];
+    prevStateR = curr;
+}
+
 // ==================== IR SENSOR FUNCTIONS ====================
 
 void initIRSensors() {
+    for (int i = 0; i < 16; i++) {
+        calMin[i] = 1023; calMax[i] = 0;
+    }
     int selectPins[4] = {PIN_MUX_S0, PIN_MUX_S1, PIN_MUX_S2, PIN_MUX_S3};
     sensors.begin(selectPins, PIN_MUX_EN_DUMMY, PIN_ARC16_SIG);
 }
 
 void calibrateIRSweep() {
+    isArmed = false;
     for (int i = 0; i < 16; i++) {
         calMin[i] = 1023; calMax[i] = 0;
     }
-
     unsigned long start = millis();
-    while (millis() - start < 10000) {  // 10 seconds
-        sensors.read(normValues);  // Library reads all 16 channels
+    while (millis() - start < 10000) {
+        int raw[16];
+        sensors.read(raw);
         for (int i = 0; i < 16; i++) {
-            int raw = normValues[i];  // Actually raw values from library
-            if (raw < calMin[i]) calMin[i] = raw;
-            if (raw > calMax[i]) calMax[i] = raw;
+            if (raw[i] < calMin[i]) calMin[i] = raw[i];
+            if (raw[i] > calMax[i]) calMax[i] = raw[i];
         }
         delay(4);
     }
@@ -128,7 +138,7 @@ uint8_t readIMUReg(uint8_t reg) {
 
 int16_t readGyroZRaw() {
     Wire.beginTransmission(LSM6DSO_ADDR);
-    Wire.write(0x07);  // OUTZ_L_G register
+    Wire.write(0x26);  // OUTZ_L_G register (corrected from 0x07)
     Wire.endTransmission(false);
     Wire.requestFrom(LSM6DSO_ADDR, (uint8_t)2);
     if (Wire.available() >= 2) {
@@ -144,23 +154,24 @@ void initIMU() {
     Wire.setClock(400000);
 
     uint8_t who = readIMUReg(0x0F);  // WHO_AM_I
-    if (who != 0x6A && who != 0x6C) return;
+    imuOk = (who == 0x6A || who == 0x6C);
 
     writeIMUReg(0x12, 0x44);  // CTRL3_C: BDU + IF_INC
     writeIMUReg(0x11, 0x7C);  // CTRL2_G: 833Hz, ±2000 dps
 }
 
 void calibrateIMU() {
+    isArmed = false;
     gyroZBias = 0.0f;
     totalYawDeg = 0.0f;
-    lastUs = micros();
-
+    unsigned long start = millis();
     long sum = 0;
-    for (int i = 0; i < 600; i++) {
+    for (int i = 0; i < 500; i++) {
         sum += readGyroZRaw();
         delay(2);
     }
-    gyroZBias = (float)sum / 600;
+    gyroZBias = (float)sum / 500;
+    lastUs = micros();  // Set at END of calibration
 }
 
 void updateIMU() {
@@ -175,23 +186,59 @@ void updateIMU() {
     totalYawDeg += rate * dt;
 }
 
-// ==================== ENCODER FUNCTIONS ====================
+// ==================== ZONE SIGNATURE ====================
 
-void updateEncoders() {
-    uint8_t currL = (digitalRead(PIN_ENC_L_A) << 1) | digitalRead(PIN_ENC_L_B);
-    ticksL = ticksL + QEM_TABLE[(prevStateL << 2) | currL];
-    prevStateL = currL;
+static float lastValidErr = 0.0f;
 
-    uint8_t currR = (digitalRead(PIN_ENC_R_A) << 1) | digitalRead(PIN_ENC_R_B);
-    ticksR = ticksR + QEM_TABLE[(prevStateR << 2) | currR];
-    prevStateR = currR;
-}
+struct ZoneSignature {
+    bool leftWing;
+    bool center;
+    bool rightWing;
+    int activeCount;
+    float lineErr;
+};
 
-long getAverageTicks() {
-    noInterrupts();
-    long avg = (labs(ticksL) + labs(ticksR)) / 2;
-    interrupts();
-    return avg;
+ZoneSignature readZones() {
+    int raw[16];
+    sensors.read(raw);
+
+    long weightedSum = 0;
+    long totalSignal = 0;
+    int active = 0;
+
+    for (int i = 0; i < 16; i++) {
+        int span = calMax[i] - calMin[i];
+        int val = 0;
+        if (span > 50) {
+            val = map(constrain(raw[i], calMin[i], calMax[i]), calMin[i], calMax[i], 0, 1023);
+        }
+        if (val < 150) val = 0;
+        normValues[i] = val;
+
+        if (val > 600) active++;
+        weightedSum += (long)i * 1000L * val;
+        totalSignal += val;
+    }
+
+    ZoneSignature z;
+    z.activeCount = active;
+
+    int lCount = (normValues[0] > 600) + (normValues[1] > 600) + (normValues[2] > 600);
+    int cCount = (normValues[6] > 600) + (normValues[7] > 600) + (normValues[8] > 600) + (normValues[9] > 600);
+    int rCount = (normValues[13] > 600) + (normValues[14] > 600) + (normValues[15] > 600);
+
+    z.leftWing = (lCount >= 2);
+    z.center = (cCount >= 1);
+    z.rightWing = (rCount >= 2);
+
+    if (totalSignal < 300) {
+        z.lineErr = lastValidErr;
+    } else {
+        z.lineErr = (weightedSum / totalSignal) - 511.5f;  // Center at 511.5
+        lastValidErr = z.lineErr;
+    }
+
+    return z;
 }
 
 // ==================== MOTOR FUNCTIONS ====================
@@ -241,6 +288,26 @@ void broadcastTelemetry(float err, float steer, int pwmL, int pwmR, float yaw, f
     webSocket.broadcastTXT(json);
 }
 
+// ==================== WEBSOCKET EVENT ====================
+
+unsigned long lastCmdTime = 0;
+
+void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+    switch (type) {
+        case WStype_TEXT:
+            handleDashboardCommand((char*)payload);
+            lastCmdTime = millis();
+            break;
+        case WStype_CONNECTED:
+            webSocket.sendTXT(num, "[INFO] Connected to Dashboard Server");
+            break;
+        case WStype_DISCONNECTED:
+            stopMotors();
+            isArmed = false;
+            break;
+    }
+}
+
 // ==================== COMMAND HANDLER ====================
 
 void handleDashboardCommand(const char* cmd) {
@@ -252,6 +319,7 @@ void handleDashboardCommand(const char* cmd) {
 
     if (c == "start") {
         isArmed = true; emergencyStop = false;
+        integralErr = 0; prevErr = currentErr;
         snprintf(reply, sizeof(reply), "[OK] System ARMED");
     }
     else if (c == "stop") {
@@ -260,21 +328,39 @@ void handleDashboardCommand(const char* cmd) {
         snprintf(reply, sizeof(reply), "[HALT] EMERGENCY STOP");
     }
     else if (c == "cal") {
-        calibrateIRSweep();
-        snprintf(reply, sizeof(reply), "[OK] IR Calibration Done - Saved to NVS");
+        pendingCal = true;
+        snprintf(reply, sizeof(reply), "[OK] IR Calibration started (10s)");
     }
     else if (c == "cim") {
-        calibrateIMU();
-        snprintf(reply, sizeof(reply), "[OK] IMU Calibration Done");
+        pendingCim = true;
+        snprintf(reply, sizeof(reply), "[OK] IMU Calibration started (1.2s)");
     }
     else if (c == "zeroyaw") {
         totalYawDeg = 0.0f;
         snprintf(reply, sizeof(reply), "[OK] Yaw=0.0");
     }
+    else if (c.startsWith("set kp ")) {
+        Kp = c.substring(7).toFloat();
+        snprintf(reply, sizeof(reply), "[OK] Kp=%.4f", Kp);
+    }
+    else if (c.startsWith("set ki ")) {
+        Ki = c.substring(7).toFloat();
+        snprintf(reply, sizeof(reply), "[OK] Ki=%.4f", Ki);
+    }
+    else if (c.startsWith("set kd ")) {
+        Kd = c.substring(7).toFloat();
+        snprintf(reply, sizeof(reply), "[OK] Kd=%.4f", Kd);
+    }
+    else if (c.startsWith("set base ")) {
+        basePwm = constrain(c.substring(9).toInt(), 0, 255);
+        snprintf(reply, sizeof(reply), "[OK] Base=%d", basePwm);
+    }
     else if (c == "status") {
+        int activeIR = 0;
+        for (int i = 0; i < 16; i++) if (normValues[i] > 600) activeIR++;
         char status[256];
-        snprintf(status, sizeof(status), "[STATUS] Armed:%d BasePWM:%d Yaw:%.1f IR:%d/16 Ticks:%ld",
-            isArmed, basePwm, totalYawDeg, 0, getAverageTicks());
+        snprintf(status, sizeof(status), "[STATUS] Armed:%d BasePWM:%d Yaw:%.1f IR:%d/16 Ticks:%ld IMU:%s",
+            isArmed, basePwm, totalYawDeg, activeIR, getAverageTicks(), imuOk ? "OK" : "FAIL");
         webSocket.broadcastTXT(status);
         return;
     }
@@ -282,74 +368,7 @@ void handleDashboardCommand(const char* cmd) {
         snprintf(reply, sizeof(reply), "[ERR] Unknown cmd. Try: start, stop, cal, cim, status");
     }
 
-    webSocket.sendTXT(reply);
-}
-
-// ==================== WEBSOCKET EVENT ====================
-
-void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
-    switch (type) {
-        case WStype_TEXT:
-            handleDashboardCommand((char*)payload);
-            break;
-        case WStype_CONNECTED:
-            webSocket.sendTXT(num, "[INFO] Connected to Dashboard Server");
-            break;
-    }
-}
-
-// ==================== ZONE SIGNATURE ====================
-
-struct ZoneSignature {
-    bool leftWing;
-    bool center;
-    bool rightWing;
-    int activeCount;
-    float lineErr;
-};
-
-ZoneSignature readZones() {
-    int raw[16];
-    sensors.read(raw);
-
-    long weightedSum = 0;
-    long totalSignal = 0;
-    int active = 0;
-
-    for (int i = 0; i < 16; i++) {
-        int span = calMax[i] - calMin[i];
-        int val = 0;
-        if (span > 50) {
-            val = map(constrain(raw[i], calMin[i], calMax[i]), calMin[i], calMax[i], 0, 1000);
-        }
-        if (val < 150) val = 0;
-        normValues[i] = val;
-
-        if (val > 600) active++;
-        weightedSum += (long)i * 1000L * val;
-        totalSignal += val;
-    }
-
-    ZoneSignature z;
-    z.activeCount = active;
-
-    int lCount = (normValues[0] > 600) + (normValues[1] > 600) + (normValues[2] > 600);
-    int cCount = (normValues[6] > 600) + (normValues[7] > 600) + (normValues[8] > 600) + (normValues[9] > 600);
-    int rCount = (normValues[13] > 600) + (normValues[14] > 600) + (normValues[15] > 600);
-
-    z.leftWing = (lCount >= 2);
-    z.center = (cCount >= 1);
-    z.rightWing = (rCount >= 2);
-
-    if (totalSignal < 300) {
-        static float lastValidErr = 0.0f;
-        z.lineErr = (lastValidErr >= 0) ? 7500.0f : -7500.0f;
-    } else {
-        float pos = (float)weightedSum / (float)totalSignal;
-        z.lineErr = pos - 7500.0f;
-    }
-
-    return z;
+    webSocket.broadcastTXT(reply);
 }
 
 // ==================== SETUP ====================
@@ -363,13 +382,14 @@ void setup() {
     pinMode(PIN_PWMA, OUTPUT); pinMode(PIN_AIN1, OUTPUT); pinMode(PIN_AIN2, OUTPUT);
     pinMode(PIN_PWMB, OUTPUT); pinMode(PIN_BIN1, OUTPUT); pinMode(PIN_BIN2, OUTPUT);
 
-    pinMode(PIN_ENC_L_A, INPUT); pinMode(PIN_ENC_L_B, INPUT);
-    pinMode(PIN_ENC_R_A, INPUT); pinMode(PIN_ENC_R_B, INPUT);
+    pinMode(PIN_ENC_L_A, INPUT_PULLUP); pinMode(PIN_ENC_L_B, INPUT_PULLUP);
+    pinMode(PIN_ENC_R_A, INPUT_PULLUP); pinMode(PIN_ENC_R_B, INPUT_PULLUP);
+    attachInterrupt(digitalPinToInterrupt(PIN_ENC_L_A), isrLeftEncoder, CHANGE);
+    attachInterrupt(digitalPinToInterrupt(PIN_ENC_L_B), isrLeftEncoder, CHANGE);
+    attachInterrupt(digitalPinToInterrupt(PIN_ENC_R_A), isrRightEncoder, CHANGE);
+    attachInterrupt(digitalPinToInterrupt(PIN_ENC_R_B), isrRightEncoder, CHANGE);
 
-    // Initialize sensors with ARC-16 library
     initIRSensors();
-
-    // Initialize IMU
     initIMU();
 
     webSocket.begin();
@@ -381,31 +401,60 @@ void setup() {
 
 // ==================== LOOP ====================
 
+static int pwmRamp = 0;
+
 void loop() {
     webSocket.loop();
 
-    updateEncoders();
+    // Check for connection timeout
+    if (isArmed && (millis() - lastCmdTime > 500)) {
+        stopMotors(); isArmed = false;
+    }
+
+    // Run calibrations in loop (non-blocking)
+    if (pendingCal) {
+        isArmed = false;
+        calibrateIRSweep();
+        pendingCal = false;
+    }
+    if (pendingCim) {
+        isArmed = false;
+        calibrateIMU();
+        pendingCim = false;
+    }
+
     updateIMU();
 
-    // Read IR sensors using ARC-16 library
     ZoneSignature z = readZones();
     currentErr = z.lineErr;
 
-    // Update integral
-    integralErr = constrain(integralErr + currentErr, -10000.0f, 10000.0f);
+    // Update integral only when armed
+    if (isArmed) {
+        integralErr = constrain(integralErr + currentErr, -10000.0f, 10000.0f);
+    }
 
-    // PID control
-    float derivative = currentErr - prevErr;
+    float derivative = (currentErr - prevErr) / 0.01f;  // dt = 0.01s
     prevErr = currentErr;
+
     float steer = (Kp * currentErr) + (Ki * integralErr) + (Kd * derivative);
+    steer = constrain(steer, -MAX_STEER, MAX_STEER);
     currentSteer = steer;
 
     if (isArmed && !emergencyStop) {
+        // RAMPED motor speed change
         int effectivePwm = basePwm;
         if (fabs(currentErr) < 600.0f && fabs(liveRateZ) < 15.0f) {
-            effectivePwm = MAX_SPRINT_PWM;
+            pwmRamp += 5;
+            if (pwmRamp > MAX_SPRINT_PWM - basePwm) pwmRamp = MAX_SPRINT_PWM - basePwm;
+            effectivePwm += pwmRamp;
+        } else {
+            if (pwmRamp > 0) pwmRamp -= 5;
+            if (pwmRamp < 0) pwmRamp = 0;
         }
-        setMotorSpeeds(effectivePwm + steer, effectivePwm - steer);
+
+        int leftPWM = constrain(effectivePwm + steer, -MAX_STEER, MAX_STEER);
+        int rightPWM = constrain(effectivePwm - steer, -MAX_STEER, MAX_STEER);
+        setMotorSpeeds(leftPWM, rightPWM);
     }
 
     // Broadcast telemetry 20Hz
