@@ -149,6 +149,7 @@ void calibrateIMU() {
     lastUs = micros();
 }
 void updateIMU() {
+    if (!imuOk) { liveRateZ = 0; return; }  // no IMU wired: skip I2C polling
     unsigned long now = micros();
     float dt = (now - lastUs) / 1e6f;
     lastUs = now;
@@ -233,6 +234,8 @@ void handleDashboardCommand(const char* cmd) {
     } else if (c == "cal") {
         pendingCal = true;
         snprintf(reply, sizeof(reply), "[OK] IR calibration started (10s) - sweep sensors over line");
+    } else if (c == "cim" && !imuOk) {
+        snprintf(reply, sizeof(reply), "[ERR] IMU not detected (WHO_AM_I failed) - reboot after wiring");
     } else if (c == "cim") {
         pendingCim = true;
         snprintf(reply, sizeof(reply), "[OK] IMU calibration started - keep robot still");
