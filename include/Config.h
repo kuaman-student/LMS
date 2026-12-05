@@ -4,7 +4,7 @@
 // ==================== 1. HARDWARE PINOUT (VERIFIED CONFLICT-FREE) ====================
 #define PIN_KEY3                16      // Tactile Pushbutton (INPUT_PULLUP, Active LOW)
 #define PIN_LED3                4       // Red Status Indicator LED (Active HIGH)
-
+ 
 // ARC-16 IR Array & CD74HC4067 Multiplexer
 #define PIN_MUX_S0              5
 #define PIN_MUX_S1              18
@@ -66,3 +66,4 @@
 #define SPRINT_KD               0.260f
 #define SPRINT_CRUISE_PWM       195     // High-speed base PWM
 #define MAX_SPRINT_PWM          235     // Straight-corridor boost cap
+#define DEFAULT_BASE_PWM          120     // Straight-corridor boost cap

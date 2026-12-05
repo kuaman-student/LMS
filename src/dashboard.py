@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 import socket
 import webbrowser
 from aiohttp import web
@@ -29,6 +28,7 @@ HTML_PAGE = """<!DOCTYPE html>
   header { display: flex; justify-content: space-between; align-items: center; padding: 12px 18px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; margin-bottom: 14px; }
   h1 { font-size: 1.2rem; letter-spacing: 0.5px; }
   h1 span { color: var(--cyan); }
+  .header-right { display: flex; gap: 10px; align-items: center; }
   .badge { font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; padding: 5px 10px; border-radius: 999px; background: #131B2E; border: 1px solid var(--border); }
   .grid { display: grid; grid-template-columns: 360px 1fr; gap: 14px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
@@ -46,21 +46,23 @@ HTML_PAGE = """<!DOCTYPE html>
   input[type=range] { width: 100%; accent-color: var(--cyan); cursor: pointer; }
   input[type=number], input[type=text] { background: #090D16; border: 1px solid var(--border); color: var(--text); font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; padding: 5px 7px; border-radius: 6px; width: 100%; }
   .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
-  canvas { width: 100%; height: 150px; background: #080B14; border: 1px solid var(--border); border-radius: 8px; display: block; }
+  canvas { width: 100%; height: 145px; background: #080B14; border: 1px solid var(--border); border-radius: 8px; display: block; }
   .ir-bars { display: grid; grid-template-columns: repeat(16, 1fr); gap: 4px; height: 70px; align-items: end; background: #080B14; padding: 8px; border-radius: 8px; border: 1px solid var(--border); margin-bottom: 12px; }
   .ir-col { background: linear-gradient(180deg, var(--cyan), var(--violet)); width: 100%; height: 4%; border-radius: 3px; transition: height 0.05s; }
-  .console { height: 140px; overflow-y: auto; background: #06080E; border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-family: 'JetBrains Mono', monospace; font-size: 0.78rem; color: #A9B7D0; margin-bottom: 8px; }
+  .console { height: 130px; overflow-y: auto; background: #06080E; border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-family: 'JetBrains Mono', monospace; font-size: 0.78rem; color: #A9B7D0; margin-bottom: 8px; }
   .cmd-bar { display: grid; grid-template-columns: 1fr 80px; gap: 8px; }
 </style>
 </head>
 <body>
 <header>
   <h1>PROJECT<span>X</span> // PID & TELEMETRY COCKPIT</h1>
-  <div class="badge" id="connStatus">WS: CONNECTING...</div>
+  <div class="header-right">
+    <div class="badge" style="color:#00E5FF">IMU YAW: <span id="lbl_yaw">0.0</span>°</div>
+    <div class="badge" id="connStatus">WS: CONNECTING...</div>
+  </div>
 </header>
 
 <div class="grid">
-  <!-- LEFT CONTROLS -->
   <div class="card">
     <h2>Motion & Calibration</h2>
     <div class="btn-grid">
@@ -68,7 +70,8 @@ HTML_PAGE = """<!DOCTYPE html>
       <button class="btn-start" onclick="sendCmd('start')">START / ARM</button>
       <button class="btn-accent" onclick="sendCmd('cal')">CAL (4s)</button>
       <button onclick="sendCmd('invert')">INVERT STEER</button>
-      <button onclick="sendCmd('status')">STATUS</button>
+      <button onclick="sendCmd('zero_yaw')">ZERO YAW</button>
+      <button style="grid-column: span 2" onclick="sendCmd('status')">STATUS</button>
     </div>
 
     <h2>Live PID & Speed Sliders</h2>
@@ -105,7 +108,6 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- RIGHT GRAPHS & CONSOLE -->
   <div class="card">
     <h2>ARC-16 Live Sensor Array (ch0 – ch15)</h2>
     <div class="ir-bars" id="irBars"></div>
@@ -113,26 +115,26 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="charts">
       <div>
         <div class="slider-head"><span>Line Error (err)</span><span id="val_err">0</span></div>
-        <canvas id="chartErr" width="420" height="150"></canvas>
+        <canvas id="chartErr" width="420" height="145"></canvas>
       </div>
       <div>
         <div class="slider-head"><span>PID Steering Output (steer)</span><span id="val_steer">0</span></div>
-        <canvas id="chartSteer" width="420" height="150"></canvas>
+        <canvas id="chartSteer" width="420" height="145"></canvas>
       </div>
       <div>
         <div class="slider-head"><span>Left Motor PWM (pwmL)</span><span id="val_pwmL">0</span></div>
-        <canvas id="chartPwmL" width="420" height="150"></canvas>
+        <canvas id="chartPwmL" width="420" height="145"></canvas>
       </div>
       <div>
         <div class="slider-head"><span>Right Motor PWM (pwmR)</span><span id="val_pwmR">0</span></div>
-        <canvas id="chartPwmR" width="420" height="150"></canvas>
+        <canvas id="chartPwmR" width="420" height="145"></canvas>
       </div>
     </div>
 
     <h2>ESP32 Telemetry & CLI Console</h2>
     <div class="console" id="consoleBox"></div>
     <div class="cmd-bar">
-      <input type="text" id="rawCmd" placeholder="Type custom command (e.g. set kp 0.04, start, stop)..." onkeydown="if(event.key==='Enter') sendRaw()">
+      <input type="text" id="rawCmd" placeholder="Type command (start, stop, cal, invert, zero_yaw, set kp 0.04)..." onkeydown="if(event.key==='Enter') sendRaw()">
       <button onclick="sendRaw()">SEND</button>
     </div>
   </div>
@@ -152,6 +154,10 @@ HTML_PAGE = """<!DOCTYPE html>
   const MAX_PTS = 120;
 
   function pushData(key, val) {
+    if (key === 'yaw') {
+      document.getElementById('lbl_yaw').textContent = val.toFixed(1);
+      return;
+    }
     if (!buffers[key]) return;
     buffers[key].push(val);
     if (buffers[key].length > MAX_PTS) buffers[key].shift();
@@ -164,7 +170,6 @@ HTML_PAGE = """<!DOCTYPE html>
     const ctx = c.getContext('2d');
     ctx.clearRect(0, 0, c.width, c.height);
 
-    // Zero reference line
     const zeroY = c.height - ((0 - minY) / (maxY - minY)) * c.height;
     ctx.strokeStyle = '#1C253B';
     ctx.lineWidth = 1;
