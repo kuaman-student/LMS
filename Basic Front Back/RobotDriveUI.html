@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ProjectX Component Dashboard</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            background: #07090F;
+            color: #E6EDF7;
+            font-family: system-ui, sans-serif;
+            padding: 20px;
+        }
+        header {
+            background: #0E1320;
+            border: 1px solid #1C253B;
+            border-radius: 12px;
+            padding: 20px;
+            margin-bottom: 25px;
+            text-align: center;
+        }
+        h1 { font-size: 1.3rem; }
+        h1 span { color: #00E5FF; }
+        .status-badge {
+            margin-top: 10px;
+            font-family: monospace;
+            font-size: 0.9rem;
+            padding: 8px 16px;
+            border-radius: 20px;
+            background: #131B2E;
+            border: 1px solid #1C253B;
+            display: inline-block;
+        }
+        .connect-info {
+            margin-top: 15px;
+            font-size: 0.85rem;
+            color: #7B8AB0;
+        }
+        .grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 20px;
+            max-width: 1200px;
+            margin: 0 auto;
+        }
+        @media (min-width: 600px) {
+            .grid { grid-template-columns: 1fr 1fr; }
+        }
+        @media (min-width: 900px) {
+            .grid { grid-template-columns: 1fr 1fr 1fr; }
+        }
+        .card {
+            background: #0E1320;
+            border: 1px solid #1C253B;
+            border-radius: 12px;
+            padding: 25px;
+        }
+        .card h2 {
+            font-size: 1rem;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            color: #7B8AB0;
+            margin-bottom: 20px;
+            padding-bottom: 10px;
+            border-bottom: 1px solid #1C253B;
+        }
+        button {
+            width: 100%;
+            font-weight: 700;
+            font-size: 1rem;
+            padding: 12px 20px;
+            border-radius: 8px;
+            border: 1px solid #1C253B;
+            cursor: pointer;
+            background: #131A2B;
+            color: #E6EDF7;
+            margin: 8px 0;
+            transition: all 0.2s;
+        }
+        button:hover { border-color: #00E5FF; background: #141C32; }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+        .btn-primary { background: #00E5FF; color: #07090F; border-color: #00E5FF; }
+        .btn-primary:hover { background: #00FFC8; }
+        .btn-danger { background: #FF3B5C; color: #07090F; border-color: #FF3B5C; }
+        .btn-danger:hover { background: #FF0033; }
+        .btn-success { background: #00E676; color: #07090F; border-color: #00E676; }
+        .btn-danger:focus { outline: 2px solid #FF3B5C; }
+        .btn-secondary { color: #E6EDF7; border-color: #1C253B; }
+        .slider-container { margin: 15px 0; }
+        .slider-label { display: flex; justify-content: space-between; margin-bottom: 8px; font-size: 0.85rem; }
+        .slider-value { font-family: monospace; min-width: 50px; text-align: right; }
+        input[type=range] { width: 100%; accent-color: #00E5FF; }
+        input[type=number] {
+            width: 80px;
+            padding: 8px;
+            border: 1px solid #1C253B;
+            border-radius: 6px;
+            background: #090D16;
+            color: #E6EDF7;
+            font-family: monospace;
+            font-size: 0.85rem;
+        }
+        .ir-grid {
+            display: grid;
+            grid-template-columns: repeat(16, 1fr);
+            grid-template-rows: 1fr;
+            align-items: end;
+            gap: 3px;
+            height: 50px;
+            background: #080B14;
+            padding: 10px;
+            border-radius: 8px;
+            border: 1px solid #1C253B;
+            margin: 10px 0;
+        }
+        .ir-bar {
+            background: linear-gradient(180deg, #00E5FF, #9B7BFF);
+            border-radius: 3px;
+            transition: height 0.1s;
+        }
+        .imu-card { text-align: center; }
+        .dial-container {
+            width: 100px;
+            height: 100px;
+            margin: 0 auto 15px auto;
+            position: relative;
+        }
+        .dial-base {
+            width: 100px;
+            height: 100px;
+            border: 3px solid #00E5FF;
+            border-radius: 50%;
+            background: #07090F;
+            position: relative;
+        }
+        .needle {
+            position: absolute;
+            width: 2px;
+            height: 35px;
+            background: #FF3B5C;
+            left: 50%;
+            top: 12px;
+            transform-origin: 50% 100%;
+            transition: transform 0.1s;
+        }
+        .dial-value {
+            position: absolute;
+            width: 100px;
+            height: 30px;
+            line-height: 30px;
+            text-align: center;
+            font-family: monospace;
+            font-size: 1.2rem;
+            font-weight: bold;
+            color: #00E5FF;
+            top: 40px;
+        }
+        .rate-value { position: absolute; bottom: 5px; width: 100px; color: #7B8AB0; font-size: 0.75rem; }
+        .charts-row { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-top: 15px; }
+        .chart-card { flex: 1; }
+        .console-output {
+            background: #06080E;
+            border: 1px solid #1C253B;
+            border-radius: 8px;
+            padding: 15px;
+            height: 180px;
+            overflow-y: auto;
+            font-family: monospace;
+            font-size: 0.8rem;
+            color: #A9B7D0;
+            margin-top: 10px;
+        }
+        .cmd-input {
+            margin-top: 10px;
+            display: grid;
+            grid-template-columns: 1fr 120px;
+            gap: 8px;
+        }
+        .status-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+            gap: 10px;
+            margin-top: 15px;
+        }
+        .status-item { background: #162038; padding: 12px; border-radius: 8px; text-align: center; }
+        .status-value { font-family: monospace; font-size: 1.2rem; font-weight: bold; color: #00E5FF; }
+                .dpad { display: grid; grid-template-columns: repeat(3, 70px); grid-template-rows: repeat(3, 60px); gap: 8px; justify-content: center; margin: 10px 0; }
+                .dpad button.active { outline: 3px solid #fff; box-shadow: 0 0 16px #00E5FF; transform: scale(0.93); }
+                .dpad button { touch-action: none; user-select: none; font-size: 1.4rem; margin: 0; padding: 0; }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>PROJECT<span>X</span> // COMPONENT DASHBOARD</h1>
+        <div class="status-badge" id="connStatus">DISCONNECTED</div>
+        <div class="connect-info" id="connectInfo">Access Point: LMS_PROJECTX_AP</div>
+    </header>
+
+    <div class="grid">
+
+        <!-- Controls Card -->
+        <div class="card">
+            <h2>System Controls</h2>
+            <button class="btn-primary" onclick="sendCmd('start')">START System</button>
+            <button class="btn-danger" onclick="sendCmd('stop')">EMERGENCY STOP</button>
+            <button class="btn-accent" onclick="sendCmd('cal')">CAL IR (10s)</button>
+            <button class="btn-accent" onclick="sendCmd('cim')">CAL IMU</button>
+            <button class="btn-accent" onclick="sendCmd('status')">STATUS Report</button>
+        </div>
+
+        <!-- PID Tuning Card -->
+        <div class="card">
+            <h2>PID Tuning</h2>
+            <div class="slider-container">
+                <div class="slider-label">
+                    <span>Kp</span>
+                    <span class="slider-value" id="kpValue">0.025</span>
+                </div>
+                <input type="range" id="kpSlider" min="0" max="0.5" step="0.001" value="0.025"
+                       oninput="updateSlider('kp', this.value)">
+            </div>
+            <div class="slider-container">
+                <div class="slider-label">
+                    <span>Ki</span>
+                    <span class="slider-value" id="kiValue">0.000</span>
+                </div>
+                <input type="range" id="kiSlider" min="0" max="0.1" step="0.0005" value="0.000"
+                       oninput="updateSlider('ki', this.value)">
+            </div>
+            <div class="slider-container">
+                <div class="slider-label">
+                    <span>Kd</span>
+                    <span class="slider-value" id="kdValue">0.180</span>
+                </div>
+                <input type="range" id="kdSlider" min="0" max="1.0" step="0.005" value="0.180"
+                       oninput="updateSlider('kd', this.value)">
+            </div>
+        </div>
+
+        <!-- Motor Speed Card -->
+        <div class="card">
+            <h2>Motor Speed</h2>
+            <div class="slider-container">
+                <div class="slider-label">
+                    <span>Base PWM</span>
+                    <span class="slider-value" id="baseValue">120</span>
+                </div>
+                <input type="range" id="baseSlider" min="0" max="255" step="1" value="120"
+                       oninput="updateSlider('base', this.value)">
+            </div>
+        </div>
+
+        <!-- IR Array Card -->
+        <div class="card">
+            <h2>Drive Control (hold to move)</h2>
+            <div class="dpad">
+                <span></span><button class="btn-primary" data-cmd="fwd">&#9650;</button><span></span>
+                <button class="btn-primary" data-cmd="left">&#9664;</button>
+                <button class="btn-danger" onclick="release()">&#9632;</button>
+                <button class="btn-primary" data-cmd="right">&#9654;</button>
+                <span></span><button class="btn-primary" data-cmd="back">&#9660;</button><span></span>
+            </div>
+            <div style="text-align:center;color:#7B8AB0;font-size:0.8rem">Arrows / WASD, Space = stop. Release = stop.</div>
+            <div id="cmdStatus" style="text-align:center;font-family:monospace;font-size:1.3rem;font-weight:bold;color:#7B8AB0;margin-top:8px">READY</div>
+            <div id="robotState" style="text-align:center;font-family:monospace;color:#A9B7D0;margin-top:4px">Motors: L 0 &nbsp; R 0</div>
+            <div id="encInfo" style="text-align:center;font-family:monospace;color:#00E5FF;margin-top:8px">Enc L: 0 &nbsp; R: 0</div>
+        </div>
+
+        <div class="card">
+            <h2>ARC-16 IR Array (16 Channels)</h2>
+            <div class="ir-grid" id="irGrid">
+                <!-- 16 bars generated by JS -->
+            </div>
+            <p style="font-size: 0.75rem; color: #7B8AB0; margin-top: 8px;">
+                Move hand over sensors to see values change
+            </p>
+        </div>
+
+        <!-- IMU Card -->
+        <div class="card imu-card">
+            <h2>IMU Yaw & Rate</h2>
+            <div class="dial-container">
+                <div class="dial-base">
+                    <div class="needle" id="yawNeedle" style="transform: rotate(0deg);"></div>
+                    <div class="dial-value" id="yawValue">0°</div>
+                    <div class="rate-value" id="rateValue">0.0 dps</div>
+                </div>
+            </div>
+            <p style="font-size: 0.8rem; color: #7B8AB0; margin-top: 8px;">
+                Rotate ESP32 to see yaw change
+            </p>
+        </div>
+
+        <!-- Telemetry Charts Card -->
+        <div class="card">
+            <h2>Live Telemetry</h2>
+            <div class="charts-row">
+                <div>
+                    <canvas id="cErr" width="250" height="120"></canvas>
+                    <div style="font-size: 0.7rem; color: #7B8AB0; margin-top: 5px;">Error</div>
+                </div>
+                <div>
+                    <canvas id="cPwmL" width="250" height="120"></canvas>
+                    <div style="font-size: 0.7rem; color: #7B8AB0; margin-top: 5px;">PWM L</div>
+                </div>
+            </div>
+            <div class="charts-row">
+                <div>
+                    <canvas id="cPwmR" width="250" height="120"></canvas>
+                    <div style="font-size: 0.7rem; color: #7B8AB0; margin-top: 5px;">PWM R</div>
+                </div>
+                <div>
+                    <canvas id="cSteer" width="250" height="120"></canvas>
+                    <div style="font-size: 0.7rem; color: #7B8AB0; margin-top: 5px;">Steer</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Console / Log Card -->
+        <div class="card">
+            <h2>Command Console</h2>
+            <div class="console-output" id="consoleOutput">
+                <span style="color: #7B8AB0;">Waiting for connection...</span>
+            </div>
+            <div class="cmd-input">
+                <input type="text" id="cmdInput" placeholder="Enter command (start/stop/cal/cim/status/set kp 0.030 etc)"
+                       onkeydown="if(event.key==='Enter') executeCmd()">
+                <button onclick="executeCmd()">SEND</button>
+            </div>
+        </div>
+
+    </div>
+
+    <script>
+const WS_URL = 'ws://192.168.4.1:9000/';
+const connStatus = document.getElementById('connStatus');
+const consoleOutput = document.getElementById('consoleOutput');
+let ws, hb;
+
+function setStatus(t, c) { connStatus.textContent = t; connStatus.style.background = c; connStatus.style.color = '#07090F'; }
+
+function connect() {
+    ws = new WebSocket(WS_URL);
+    ws.onopen = () => { setStatus('WEBSOCKET CONNECTED', '#00E676'); clearInterval(hb); hb = setInterval(() => ws.readyState === 1 && ws.send('ping'), 200); };
+    ws.onclose = () => { setStatus('DISCONNECTED', '#FF3B5C'); clearInterval(hb); setTimeout(connect, 2000); };
+    ws.onmessage = (e) => {
+        let d = null;
+        try { d = JSON.parse(e.data); } catch (_) {}
+        if (!d || typeof d !== 'object') { addConsoleLog(e.data); return; }
+        const t = d.tel;
+        if (t) {
+            if (Array.isArray(t.ir)) updateIRBars(t.ir);
+            if (t.imu === 0) { document.getElementById('yawValue').textContent = 'NO IMU'; document.getElementById('rateValue').textContent = 'check SDA21/SCL22'; }
+            else if (t.yaw !== undefined) updateIMU(t.yaw, t.rz || 0);
+            document.getElementById('robotState').innerHTML = 'Motors: L ' + t.pL + ' &nbsp; R ' + t.pR;
+            if (t.eL !== undefined) document.getElementById('encInfo').innerHTML = 'Enc L: ' + t.eL + ' &nbsp; R: ' + t.eR;
+            if (t.err !== undefined) updateCharts(t.err, t.str || 0, t.pL || 0, t.pR || 0);
+        }
+        if (d.log) addConsoleLog(d.log);
+        if (d.status) addConsoleLog(d.status);
+    };
+}
+
+// ---- IR bars: build once, update heights ----
+const irGrid = document.getElementById('irGrid');
+irGrid.innerHTML = '';
+const irBars = [];
+for (let i = 0; i < 16; i++) { const b = document.createElement('div'); b.className = 'ir-bar'; irGrid.appendChild(b); irBars.push(b); }
+function updateIRBars(v) {
+    for (let i = 0; i < 16; i++) {
+        const x = v[i] || 0;
+        irBars[i].style.height = Math.max(4, Math.min(100, Math.round(x / 1023 * 100))) + '%';
+        irBars[i].title = 'Ch' + i + ': ' + x;
+    }
+}
+
+// ---- IMU ----
+function updateIMU(yaw, rate) {
+    document.getElementById('yawNeedle').style.transform = 'rotate(' + yaw + 'deg)';
+    document.getElementById('yawValue').textContent = yaw.toFixed(1) + '\u00b0';
+    document.getElementById('rateValue').textContent = rate.toFixed(1) + ' dps';
+}
+
+// ---- Charts ----
+const MAXP = 100;
+const series = { err: [], str: [], pL: [], pR: [] };
+function drawChart(id, data, range, color) {
+    const c = document.getElementById(id); if (!c) return;
+    const ctx = c.getContext('2d'), w = c.width, h = c.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.strokeStyle = 'rgba(255,255,255,0.15)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+    data.forEach((v, i) => {
+        const x = i * w / (MAXP - 1), y = h / 2 - Math.max(-1, Math.min(1, v / range)) * (h / 2 - 2);
+        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.stroke();
+}
+function updateCharts(err, str, pL, pR) {
+    const vals = { err, str, pL, pR };
+    for (const k in vals) { series[k].push(vals[k]); if (series[k].length > MAXP) series[k].shift(); }
+    drawChart('cErr', series.err, 7500, '#00E5FF');
+    drawChart('cPwmL', series.pL, 255, '#00E676');
+    drawChart('cPwmR', series.pR, 255, '#FFB300');
+    drawChart('cSteer', series.str, 255, '#FF3B5C');
+}
+
+// ---- Console ----
+function addConsoleLog(msg) {
+    const div = document.createElement('div');
+    div.textContent = msg;
+    div.style.cssText = 'color:#A9B7D0;font-family:monospace;font-size:0.8rem';
+    consoleOutput.insertBefore(div, consoleOutput.firstChild);
+    while (consoleOutput.children.length > 10) consoleOutput.removeChild(consoleOutput.lastChild);
+}
+
+// ---- Commands ----
+function sendCmd(cmd) {
+    if (ws && ws.readyState === 1) { ws.send(cmd); addConsoleLog('> ' + cmd); }
+    else addConsoleLog('ERROR: WebSocket not connected');
+}
+function executeCmd() {
+    const i = document.getElementById('cmdInput'), v = i.value.trim();
+    if (v) { sendCmd(v); i.value = ''; }
+}
+let sliderTimer;
+function updateSlider(p, v) {
+    const el = document.getElementById(p + 'Value');
+    if (el) el.textContent = parseFloat(v).toFixed(p === 'base' ? 0 : 4);
+    clearTimeout(sliderTimer);
+    sliderTimer = setTimeout(() => sendCmd('set ' + p + ' ' + v), 100);  // debounce
+}
+
+// ---- Drive controls: hold = move, release = stop ----
+const NAMES = { fwd: 'FORWARD', back: 'BACKWARD', left: 'TURN LEFT', right: 'TURN RIGHT', stop: 'STOPPED' };
+function showCmd(c) {
+    const ok = ws && ws.readyState === 1, el = document.getElementById('cmdStatus');
+    el.textContent = (ok ? '' : 'NOT SENT - ') + NAMES[c];
+    el.style.color = !ok ? '#FFB300' : (c === 'stop' ? '#FF3B5C' : '#00E676');
+    document.querySelectorAll('[data-cmd]').forEach(b => b.classList.toggle('active', b.dataset.cmd === c));
+}
+function press(c) { sendCmd(c); showCmd(c); }
+function release() { sendCmd('stop'); showCmd('stop'); }
+document.querySelectorAll('[data-cmd]').forEach(b => {
+    b.addEventListener('pointerdown', e => { e.preventDefault(); press(b.dataset.cmd); });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => b.addEventListener(ev, e => { if (ev !== 'pointerleave' || e.buttons) release(); }));
+});
+const KEYS = { ArrowUp: 'fwd', w: 'fwd', ArrowDown: 'back', s: 'back', ArrowLeft: 'left', a: 'left', ArrowRight: 'right', d: 'right' };
+let heldKey = null;
+document.addEventListener('keydown', e => {
+    if (e.target.tagName === 'INPUT') return;
+    if (e.key === ' ') { e.preventDefault(); heldKey = null; release(); return; }
+    const c = KEYS[e.key];
+    if (c && !e.repeat) { e.preventDefault(); heldKey = e.key; press(c); }
+});
+document.addEventListener('keyup', e => { if (e.key === heldKey) { heldKey = null; release(); } });
+window.addEventListener('blur', release);
+
+connect();
+</script>
+</body>
+</html>

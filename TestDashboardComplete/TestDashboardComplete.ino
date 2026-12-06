@@ -36,6 +36,8 @@ const char* ap_password = "projectx123";
 #define MAX_STEER 255
 #define HEARTBEAT_MS 500
 
+struct ZoneSignature { bool leftWing, center, rightWing; int activeCount; float lineErr; };
+
 WebSocketsServer webSocket = WebSocketsServer(9000);
 
 int calMin[16], calMax[16], normValues[16];
@@ -169,7 +171,6 @@ void updateIMU() {
 }
 
 // ---------- Zones / line error ----------
-struct ZoneSignature { bool leftWing, center, rightWing; int activeCount; float lineErr; };
 
 ZoneSignature readZones() {
     int raw[16];

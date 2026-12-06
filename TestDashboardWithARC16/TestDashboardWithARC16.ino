@@ -27,7 +27,6 @@ const char* ap_password = "projectx123";
 #define PIN_I2C_SDA 21
 #define PIN_I2C_SCL 22
 #define PIN_LED3 4
-#define LSM6DSO_ADDR 0x6A
 
 #define DEFAULT_KP 0.025f
 #define DEFAULT_KI 0.000f
@@ -36,6 +35,8 @@ const char* ap_password = "projectx123";
 #define MAX_SPRINT_PWM 235
 #define MAX_STEER 255
 #define HEARTBEAT_MS 500
+
+struct ZoneSignature { bool leftWing, center, rightWing; int activeCount; float lineErr; };
 
 WebSocketsServer webSocket = WebSocketsServer(9000);
 ARC16 sensors;
@@ -51,6 +52,7 @@ float Kp = DEFAULT_KP, Ki = DEFAULT_KI, Kd = DEFAULT_KD;
 int basePwm = EXPLORE_BASE_PWM;
 bool isArmed = false, emergencyStop = false, imuOk = false;
 bool pendingCal = false, pendingCim = false;
+uint8_t imuAddr = 0x6A, imuWho = 0;
 
 const int8_t QEM_TABLE[16] = {0,-1,1,0, 1,0,0,-1, -1,0,0,1, 0,1,-1,0};
 
@@ -76,6 +78,8 @@ long getAverageTicks() {
 
 // ---------- IR (only this block differs from the manual-MUX version) ----------
 void initIRSensors() {
+    analogReadResolution(10);  // ESP32 default is 12-bit; ARC16 expects 0-1023
+    analogSetPinAttenuation(PIN_ARC16_SIG, ADC_11db);
     int sel[4] = {PIN_MUX_S0, PIN_MUX_S1, PIN_MUX_S2, PIN_MUX_S3};
     sensors.begin(sel, PIN_MUX_EN_DUMMY, PIN_ARC16_SIG);
 }
@@ -108,20 +112,20 @@ void calibrateIRSweep() {
 
 // ---------- IMU ----------
 void writeIMUReg(uint8_t reg, uint8_t val) {
-    Wire.beginTransmission(LSM6DSO_ADDR);
+    Wire.beginTransmission(imuAddr);
     Wire.write(reg); Wire.write(val); Wire.endTransmission();
 }
 uint8_t readIMUReg(uint8_t reg) {
-    Wire.beginTransmission(LSM6DSO_ADDR);
+    Wire.beginTransmission(imuAddr);
     Wire.write(reg); Wire.endTransmission(false);
-    Wire.requestFrom(LSM6DSO_ADDR, (uint8_t)1);
+    Wire.requestFrom(imuAddr, (uint8_t)1);
     return Wire.available() ? Wire.read() : 0;
 }
 int16_t readGyroZRaw() {
-    Wire.beginTransmission(LSM6DSO_ADDR);
+    Wire.beginTransmission(imuAddr);
     Wire.write(0x26);  // OUTZ_L_G
     Wire.endTransmission(false);
-    Wire.requestFrom(LSM6DSO_ADDR, (uint8_t)2);
+    Wire.requestFrom(imuAddr, (uint8_t)2);
     if (Wire.available() >= 2) {
         uint8_t lo = Wire.read(), hi = Wire.read();
         return (int16_t)((hi << 8) | lo);
@@ -130,12 +134,23 @@ int16_t readGyroZRaw() {
 }
 void initIMU() {
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-    Wire.setClock(400000);
-    uint8_t who = readIMUReg(0x0F);
-    imuOk = (who == 0x6A || who == 0x6C);
+    Wire.setClock(100000);  // slow for probing; tolerant of weak pull-ups
+    imuOk = false;
+    delay(20);
+    const uint8_t addrs[2] = {0x6A, 0x6B};  // SA0 low / high
+    for (int a = 0; a < 2 && !imuOk; a++) {
+        imuAddr = addrs[a];
+        imuWho = readIMUReg(0x0F);
+        // LSM6DS3=0x69, DSL/DS3TR-C=0x6A, DSO/DSOX=0x6C, DSR=0x6B, DSV=0x70
+        imuOk = (imuWho == 0x69 || imuWho == 0x6A || imuWho == 0x6B || imuWho == 0x6C || imuWho == 0x70);
+    }
     if (!imuOk) return;
+    writeIMUReg(0x12, 0x01);  // software reset
+    delay(20);
     writeIMUReg(0x12, 0x44);  // BDU + IF_INC
-    writeIMUReg(0x11, 0x7C);  // 833Hz, 2000dps
+    writeIMUReg(0x11, 0x7C);  // gyro 833Hz, 2000dps
+    delay(50);
+    Wire.setClock(400000);
 }
 void calibrateIMU() {
     gyroZBias = 0; totalYawDeg = 0;
@@ -160,7 +175,6 @@ void updateIMU() {
 }
 
 // ---------- Zones / line error ----------
-struct ZoneSignature { bool leftWing, center, rightWing; int activeCount; float lineErr; };
 
 ZoneSignature readZones() {
     int raw[16];
@@ -234,8 +248,6 @@ void handleDashboardCommand(const char* cmd) {
     } else if (c == "cal") {
         pendingCal = true;
         snprintf(reply, sizeof(reply), "[OK] IR calibration started (10s) - sweep sensors over line");
-    } else if (c == "cim" && !imuOk) {
-        snprintf(reply, sizeof(reply), "[ERR] IMU not detected (WHO_AM_I failed) - reboot after wiring");
     } else if (c == "cim") {
         pendingCim = true;
         snprintf(reply, sizeof(reply), "[OK] IMU calibration started - keep robot still");
@@ -250,8 +262,8 @@ void handleDashboardCommand(const char* cmd) {
         int act = 0;
         for (int i = 0; i < 16; i++) if (normValues[i] > 600) act++;
         char s[200];
-        snprintf(s, sizeof(s), "[STATUS] Armed:%d Base:%d Yaw:%.1f IR:%d/16 Ticks:%ld IMU:%s Kp:%.3f Ki:%.3f Kd:%.3f",
-                 isArmed, basePwm, totalYawDeg, act, getAverageTicks(), imuOk ? "OK" : "FAIL", Kp, Ki, Kd);
+        snprintf(s, sizeof(s), "[STATUS] Armed:%d Base:%d Yaw:%.1f IR:%d/16 Ticks:%ld IMU:%s(0x%02X@0x%02X) Kp:%.3f Ki:%.3f Kd:%.3f",
+                 isArmed, basePwm, totalYawDeg, act, getAverageTicks(), imuOk ? "OK" : "FAIL", imuWho, imuAddr, Kp, Ki, Kd);
         webSocket.broadcastTXT(s);
         return;
     } else {
@@ -278,6 +290,7 @@ void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t lengt
 
 // ---------- Setup / Loop ----------
 void setup() {
+    Serial.begin(115200);
     WiFi.mode(WIFI_AP);
     WiFi.softAP(ap_ssid, ap_password);
 
@@ -301,6 +314,8 @@ void setup() {
     webSocket.begin();
     webSocket.onEvent(onWebSocketEvent);
 
+    Serial.printf("AP: %s  IP: %s  WS port 9000\n", ap_ssid, WiFi.softAPIP().toString().c_str());
+    Serial.printf("IMU: %s  WHO_AM_I=0x%02X  addr=0x%02X\n", imuOk ? "OK" : "NOT FOUND", imuWho, imuAddr);
     delay(500);
     if (imuOk) calibrateIMU();  // robot must be still at boot
     lastUs = micros();
@@ -312,7 +327,12 @@ void loop() {
     if (isArmed && millis() - lastCmdTime > HEARTBEAT_MS) { stopMotors(); isArmed = false; }
 
     if (pendingCal) { pendingCal = false; isArmed = false; stopMotors(); calibrateIRSweep(); webSocket.broadcastTXT("[OK] IR calibration done"); }
-    if (pendingCim) { pendingCim = false; isArmed = false; stopMotors(); calibrateIMU();    webSocket.broadcastTXT("[OK] IMU calibration done"); }
+    if (pendingCim) {
+        pendingCim = false; isArmed = false; stopMotors();
+        if (!imuOk) initIMU();  // retry detection (hot-plug)
+        if (imuOk) { calibrateIMU(); webSocket.broadcastTXT("[OK] IMU calibration done"); }
+        else webSocket.broadcastTXT("[ERR] IMU not found at 0x6A/0x6B - check SDA21 SCL22 3V3 GND");
+    }
 
     updateIMU();
 
