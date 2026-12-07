@@ -41,7 +41,7 @@ struct ZoneSignature { bool leftWing, center, rightWing; int activeCount; float 
 WebSocketsServer webSocket = WebSocketsServer(9000);
 ARC16 sensors;
 
-int calMin[16], calMax[16], normValues[16];
+int calMin[16], calMax[16], normValues[16], rawIR[16];   // rawIR = uncalibrated sensor readings
 volatile long ticksL = 0, ticksR = 0;
 volatile uint8_t prevStateL = 0, prevStateR = 0;
 float gyroZBias = 0, liveRateZ = 0, totalYawDeg = 0;
@@ -177,7 +177,7 @@ void updateIMU() {
 // ---------- Zones / line error ----------
 
 ZoneSignature readZones() {
-    int raw[16];
+    int* raw = rawIR;
     readRaw(raw);
     long weightedSum = 0, totalSignal = 0;
     int active = 0;
@@ -224,7 +224,9 @@ void broadcastTelemetry(float err, float steer, int pwmL, int pwmR, float yaw, f
         "{\"tel\":{\"err\":%.1f,\"str\":%.1f,\"pL\":%d,\"pR\":%d,\"yaw\":%.2f,\"rz\":%.1f,\"ir\":[",
         err, steer, pwmL, pwmR, yaw, rateZ);
     for (int i = 0; i < 16; i++)
-        n += snprintf(json + n, sizeof(json) - n, "%d%s", normValues[i], (i < 15) ? "," : "]}}");
+        n += snprintf(json + n, sizeof(json) - n, "%d%s", normValues[i], (i < 15) ? "," : "],\"raw\":[");
+    for (int i = 0; i < 16; i++)
+        n += snprintf(json + n, sizeof(json) - n, "%d%s", rawIR[i], (i < 15) ? "," : "]}}");
     webSocket.broadcastTXT(json);
 }
 

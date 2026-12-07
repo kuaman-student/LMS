@@ -332,7 +332,8 @@ function connect() {
         if (!d || typeof d !== 'object') { addConsoleLog(e.data); return; }
         const t = d.tel;
         if (t) {
-            if (Array.isArray(t.ir)) updateIRBars(t.ir);
+            if (Array.isArray(t.raw)) lastRaw = t.raw;
+            if (Array.isArray(t.ir)) updateIRBars(rawMode && lastRaw ? lastRaw : t.ir);
             if (t.yaw !== undefined) updateIMU(t.yaw, t.rz || 0);
             if (t.err !== undefined) updateCharts(t.err, t.str || 0, t.pL || 0, t.pR || 0);
         }
@@ -346,11 +347,25 @@ const irGrid = document.getElementById('irGrid');
 irGrid.innerHTML = '';
 const irBars = [];
 for (let i = 0; i < 16; i++) { const b = document.createElement('div'); b.className = 'ir-bar'; irGrid.appendChild(b); irBars.push(b); }
+let lastRaw = null, rawMode = true;
+const irNums = document.createElement('div');
+irNums.style.cssText = 'display:grid;grid-template-columns:repeat(4,1fr);gap:2px 6px;font-family:monospace;font-size:0.72rem;color:#A9B7D0;margin-top:6px';
+const irNumEls = [];
+for (let i = 0; i < 16; i++) { const sp = document.createElement('span'); sp.textContent = i + ':-'; irNums.appendChild(sp); irNumEls.push(sp); }
+irGrid.insertAdjacentElement('afterend', irNums);
+const irToggle = document.createElement('button');
+irToggle.style.cssText = 'padding:6px 10px;font-size:0.75rem;margin:8px 0 0';
+function irToggleText() { irToggle.textContent = rawMode ? 'SHOWING RAW (uncalibrated) - tap for calibrated' : 'SHOWING CALIBRATED - tap for raw'; }
+irToggle.onclick = () => { rawMode = !rawMode; irToggleText(); };
+irToggleText();
+irNums.insertAdjacentElement('afterend', irToggle);
 function updateIRBars(v) {
+    const sc = Math.max.apply(null, v) > 1023 ? 4095 : 1023;   // auto-detect 10-bit / 12-bit readings
     for (let i = 0; i < 16; i++) {
         const x = v[i] || 0;
-        irBars[i].style.height = Math.max(4, Math.min(100, Math.round(x / 1023 * 100))) + '%';
+        irBars[i].style.height = Math.max(4, Math.min(100, Math.round(x / sc * 100))) + '%';
         irBars[i].title = 'Ch' + i + ': ' + x;
+        irNumEls[i].textContent = i + ':' + x;
     }
 }
 
