@@ -24,8 +24,8 @@
 #define PIN_AIN1         26
 #define PIN_AIN2         27
 #define PIN_PWMB         32
-#define PIN_BIN1         25
-#define PIN_BIN2         13 //
+#define PIN_BIN1         13
+#define PIN_BIN2         25 //
 
 // LSM6DSO IMU (I2C @ 400kHz)
 #define PIN_I2C_SDA      21

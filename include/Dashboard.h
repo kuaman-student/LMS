@@ -56,7 +56,8 @@ namespace Dashboard {
   .ir-cell{background:#080B14;border:1px solid var(--bdr);border-radius:7px;padding:5px 6px}
   .ir-head{display:flex;justify-content:space-between;font-family:monospace;font-size:.7rem;margin-bottom:3px;color:var(--mt)}
   .ir-head b{color:var(--cy)}
-  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px}
+  .stats{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-bottom:10px}
+  @media(max-width:700px){.stats{grid-template-columns:repeat(2,1fr)}}
   .stat{background:#080B14;border:1px solid var(--bdr);border-radius:8px;padding:8px;font-family:monospace}
   .stat small{display:block;color:var(--mt);font-size:.68rem}
   .stat b{font-size:.95rem;color:var(--cy)}
@@ -104,6 +105,7 @@ namespace Dashboard {
       <div class="ir-wrap" id="irBox"></div>
 
       <div class="stats">
+        <div class="stat"><small>IR AVG</small><b id="m_iravg">0.0</b></div>
         <div class="stat"><small>IMU YAW</small><b id="m_yaw">0.0°</b></div>
         <div class="stat"><small>GYRO Z</small><b id="m_gz">0.0 dps</b></div>
         <div class="stat"><small>TICKS L / R</small><b id="m_tk">0 / 0</b></div>
@@ -183,6 +185,10 @@ async function poll(){
     st.textContent=d.arm?'ARMED // LIVE':'DISARMED // LIVE';
     st.style.color=d.arm?'#00E676':'#00E5FF';
     d.ir.forEach((v,i)=>drawIR(i,v));
+    const irAvg=d.ir.length?d.ir.reduce((a,b)=>a+b,0)/d.ir.length:0;
+    const avgEl=document.getElementById('m_iravg');
+    avgEl.textContent=irAvg.toFixed(1);
+    avgEl.style.color=(irAvg>=500)?'#00E676':'#00E5FF';
     document.getElementById('m_yaw').textContent=d.yaw.toFixed(1)+'°';
     document.getElementById('m_gz').textContent=d.gz.toFixed(1)+' dps';
     document.getElementById('m_tk').textContent=d.tL+' / '+d.tR;
