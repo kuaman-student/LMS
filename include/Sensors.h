@@ -1,0 +1,372 @@
+#pragma once
+#include <Arduino.h>
+#include <Wire.h>
+#include <QTRSensors.h>
+#include <soc/gpio_reg.h>
+#include "Config.h"
+
+class Sensors {
+public:
+    QTRSensors qtr;
+    uint16_t irVal[IR_SENSOR_COUNT] = {0};
+    uint16_t irPos = 3500;
+    int16_t  irErr = 0;
+    bool     irCalibrated = false;
+
+    bool     imuFound = false;
+    bool     imuCalibrated = false;
+    float    yawDeg = 0.0f;
+    float    gyroZ_dps = 0.0f;
+
+    float    velL_mms = 0.0f;
+    float    velR_mms = 0.0f;
+    float    velAvg_mms = 0.0f;
+
+    void begin() {
+        _instance = this;
+
+        // 1. Pololu QTRX-8RC
+        qtr.setTypeRC();
+        qtr.setSensorPins(IR_PINS, IR_SENSOR_COUNT);
+        qtr.setTimeout(QTRX_TIMEOUT_US);
+
+        // 2. Encoders (Input-only pins 34-39)
+        pinMode(PIN_ENC_L_A, INPUT);
+        pinMode(PIN_ENC_L_B, INPUT);
+        pinMode(PIN_ENC_R_A, INPUT);
+        pinMode(PIN_ENC_R_B, INPUT);
+        setEncEnabled(true);
+
+        // 3. LSM6DSO IMU
+        Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+        Wire.setClock(IMU_I2C_FREQ);
+        initIMUHardware();
+    }
+
+    // ---------- POWER TOGGLES ----------
+    void setIrEnabled(bool en) {
+        _irOn = en;
+        if (!en) {
+            for (int i = 0; i < IR_SENSOR_COUNT; i++) pinMode(IR_PINS[i], INPUT);
+        }
+    }
+
+    void setImuEnabled(bool en) {
+        if (_imuOn == en) return;
+        _imuOn = en;
+        if (!imuFound) return;
+        if (en) {
+            imuWriteReg(0x11, 0x68); // Gyro 416 Hz, ±1000 dps (Wake Up)
+            delay(50);
+            _lastImuUs = micros();
+            _prevGyroZ = 0.0f;
+        } else {
+            imuWriteReg(0x11, 0x00); // Gyro Power-Down (True power save)
+            gyroZ_dps = 0.0f;
+        }
+    }
+
+    void setEncEnabled(bool en) {
+        if (_encOn == en && _encAttached) return;
+        _encOn = en;
+        if (en) {
+            uint32_t in1 = REG_READ(GPIO_IN1_REG);
+            _prevStateL = (((in1 >> (PIN_ENC_L_A - 32)) & 1) << 1) | ((in1 >> (PIN_ENC_L_B - 32)) & 1);
+            _prevStateR = (((in1 >> (PIN_ENC_R_A - 32)) & 1) << 1) | ((in1 >> (PIN_ENC_R_B - 32)) & 1);
+            attachInterrupt(digitalPinToInterrupt(PIN_ENC_L_A), isrLeftTrampoline, CHANGE);
+            attachInterrupt(digitalPinToInterrupt(PIN_ENC_L_B), isrLeftTrampoline, CHANGE);
+            attachInterrupt(digitalPinToInterrupt(PIN_ENC_R_A), isrRightTrampoline, CHANGE);
+            attachInterrupt(digitalPinToInterrupt(PIN_ENC_R_B), isrRightTrampoline, CHANGE);
+            _encAttached = true;
+            _lastVelMs = millis();
+            getEncoders(_lastVelEncL, _lastVelEncR);
+        } else if (_encAttached) {
+            detachInterrupt(digitalPinToInterrupt(PIN_ENC_L_A));
+            detachInterrupt(digitalPinToInterrupt(PIN_ENC_L_B));
+            detachInterrupt(digitalPinToInterrupt(PIN_ENC_R_A));
+            detachInterrupt(digitalPinToInterrupt(PIN_ENC_R_B));
+            _encAttached = false;
+            velL_mms = velR_mms = velAvg_mms = 0.0f;
+        }
+    }
+
+    // ---------- IR FUNCTIONS ----------
+    void resetIrCalibration() {
+        qtr.resetCalibration();
+        irCalibrated = false;
+    }
+
+    void calibrateIrOnce() {
+        if (!_irOn) return;
+        qtr.calibrate(); // 10 reads (~15-25ms)
+    }
+
+    void finishIrCalibration() {
+        irCalibrated = qtr.calibrationOn.initialized;
+    }
+
+    void updateIR(uint8_t lineMode) {
+        if (!_irOn) return;
+
+        if (irCalibrated && qtr.calibrationOn.initialized) {
+            irPos = (lineMode == TRACK_LINE_WHITE)
+                        ? qtr.readLineWhite(irVal)
+                        : qtr.readLineBlack(irVal);
+            irErr = (int16_t)irPos - 3500;
+        } else {
+            // RAW mode (0 - 2500 us) + approximate weighted center
+            qtr.read(irVal);
+            uint32_t wSum = 0, wTotal = 0;
+            for (int i = 0; i < IR_SENSOR_COUNT; i++) {
+                uint32_t w = (lineMode == TRACK_LINE_WHITE)
+                                 ? (irVal[i] < QTRX_TIMEOUT_US ? (QTRX_TIMEOUT_US - irVal[i]) : 0)
+                                 : irVal[i];
+                if (w < 350) w = 0;
+                wSum += w * (i * 1000UL);
+                wTotal += w;
+            }
+            if (wTotal > 0) irPos = (uint16_t)(wSum / wTotal);
+            else irPos = (irPos < 3500) ? 0 : 7000;
+            irErr = (int16_t)irPos - 3500;
+        }
+    }
+
+    void copyIrMinMax(uint16_t outMin[IR_SENSOR_COUNT], uint16_t outMax[IR_SENSOR_COUNT]) {
+        if (qtr.calibrationOn.initialized && qtr.calibrationOn.minimum && qtr.calibrationOn.maximum) {
+            for (int i = 0; i < IR_SENSOR_COUNT; i++) {
+                outMin[i] = qtr.calibrationOn.minimum[i];
+                outMax[i] = qtr.calibrationOn.maximum[i];
+            }
+        } else {
+            for (int i = 0; i < IR_SENSOR_COUNT; i++) {
+                outMin[i] = 0;
+                outMax[i] = QTRX_TIMEOUT_US;
+            }
+        }
+    }
+
+    // ---------- IMU FUNCTIONS (NON-BLOCKING CALIB + UPDATE) ----------
+    void startImuCalibration() {
+        if (!imuFound || !_imuOn) return;
+        _calibSum = 0;
+        _calibCount = 0;
+        _calibDiscard = 35;
+        _calibMin = 32767;
+        _calibMax = -32768;
+        _calibWaitUntil = millis() + 350; // Brief settle before sampling
+        imuCalibrated = false;
+    }
+
+    // Returns true when 300 samples collected
+    bool stepImuCalibration(int &outSpread) {
+        if (!imuFound || !_imuOn) { outSpread = 0; return true; }
+        if (millis() < _calibWaitUntil) return false;
+        if ((imuReadReg(0x1E) & 0x02) == 0) return false;
+
+        int16_t raw = 0;
+        if (!readGyroZRaw(raw)) return false;
+
+        if (_calibDiscard > 0) {
+            _calibDiscard--;
+            return false;
+        }
+
+        _calibSum += raw;
+        if (raw < _calibMin) _calibMin = raw;
+        if (raw > _calibMax) _calibMax = raw;
+        _calibCount++;
+
+        if (_calibCount >= 300) {
+            _gyroZBias = (float)_calibSum / (float)_calibCount;
+            yawDeg = 0.0f;
+            _prevGyroZ = 0.0f;
+            gyroZ_dps = 0.0f;
+            _lastImuUs = micros();
+            imuCalibrated = true;
+            outSpread = (int)(_calibMax - _calibMin);
+            return true;
+        }
+        return false;
+    }
+
+    void zeroYaw() {
+        yawDeg = 0.0f;
+        _prevGyroZ = 0.0f;
+        _lastImuUs = micros();
+    }
+
+    void updateIMU() {
+        if (!imuFound || !_imuOn) return;
+        if ((imuReadReg(0x1E) & 0x02) == 0) return;
+
+        int16_t raw = 0;
+        if (!readGyroZRaw(raw)) return;
+
+        uint32_t now = micros();
+        float dt = (now - _lastImuUs) * 1e-6f;
+        _lastImuUs = now;
+        if (dt <= 0.0f || dt > 0.15f) return;
+
+        float bias = imuCalibrated ? _gyroZBias : 0.0f;
+        float gz = (raw - bias) * 0.035f * YAW_SIGN;
+        if (imuCalibrated && fabsf(gz) < 0.45f) gz = 0.0f;
+
+        yawDeg += 0.5f * (_prevGyroZ + gz) * dt;
+        _prevGyroZ = gz;
+        gyroZ_dps = gz;
+    }
+
+    // ---------- ENCODER & VELOCITY FUNCTIONS ----------
+    void getEncoders(int32_t &L, int32_t &R) {
+        portENTER_CRITICAL(&_encMux);
+        L = _encLeftRaw  * ENC_L_DIR;
+        R = _encRightRaw * ENC_R_DIR;
+        portEXIT_CRITICAL(&_encMux);
+    }
+
+    void resetEncoders() {
+        portENTER_CRITICAL(&_encMux);
+        _encLeftRaw  = 0;
+        _encRightRaw = 0;
+        portEXIT_CRITICAL(&_encMux);
+        _lastVelEncL = 0;
+        _lastVelEncR = 0;
+        _lastVelMs = millis();
+        velL_mms = velR_mms = velAvg_mms = 0.0f;
+    }
+
+    void getDistancesMM(float &dL, float &dR, float &dAvg) {
+        int32_t L, R;
+        getEncoders(L, R);
+        dL = L / TICKS_PER_MM;
+        dR = R / TICKS_PER_MM;
+        dAvg = 0.5f * (dL + dR);
+    }
+
+    void updateVelocity() {
+        if (!_encOn) { velL_mms = velR_mms = velAvg_mms = 0.0f; return; }
+        uint32_t now = millis();
+        uint32_t dtMs = now - _lastVelMs;
+        if (dtMs < 40) return;
+
+        int32_t curL, curR;
+        getEncoders(curL, curR);
+        float dtSec = dtMs * 0.001f;
+
+        float rawVelL = ((curL - _lastVelEncL) / TICKS_PER_MM) / dtSec;
+        float rawVelR = ((curR - _lastVelEncR) / TICKS_PER_MM) / dtSec;
+
+        // Smooth low-pass for clean live speed display
+        velL_mms = 0.6f * velL_mms + 0.4f * rawVelL;
+        velR_mms = 0.6f * velR_mms + 0.4f * rawVelR;
+        velAvg_mms = 0.5f * (velL_mms + velR_mms);
+
+        _lastVelEncL = curL;
+        _lastVelEncR = curR;
+        _lastVelMs = now;
+    }
+
+private:
+    bool _irOn = true;
+    bool _imuOn = true;
+    bool _encOn = true;
+    bool _encAttached = false;
+
+    uint8_t  _imuAddr = IMU_I2C_ADDR;
+    float    _gyroZBias = 0.0f;
+    float    _prevGyroZ = 0.0f;
+    uint32_t _lastImuUs = 0;
+
+    int64_t  _calibSum = 0;
+    int      _calibCount = 0;
+    int      _calibDiscard = 0;
+    int16_t  _calibMin = 0, _calibMax = 0;
+    uint32_t _calibWaitUntil = 0;
+
+    volatile int32_t _encLeftRaw = 0;
+    volatile int32_t _encRightRaw = 0;
+    volatile uint8_t _prevStateL = 0;
+    volatile uint8_t _prevStateR = 0;
+    portMUX_TYPE     _encMux = portMUX_INITIALIZER_UNLOCKED;
+
+    int32_t  _lastVelEncL = 0;
+    int32_t  _lastVelEncR = 0;
+    uint32_t _lastVelMs = 0;
+
+    static Sensors* _instance;
+
+    static constexpr int8_t QEM[16] = {
+        0,  1, -1,  0,
+       -1,  0,  0,  1,
+        1,  0,  0, -1,
+        0, -1,  1,  0
+    };
+
+    static void IRAM_ATTR isrLeftTrampoline() {
+        if (!_instance) return;
+        uint32_t in1 = REG_READ(GPIO_IN1_REG);
+        uint8_t a = (in1 >> (PIN_ENC_L_A - 32)) & 1;
+        uint8_t b = (in1 >> (PIN_ENC_L_B - 32)) & 1;
+        uint8_t curr = (a << 1) | b;
+        _instance->_encLeftRaw += QEM[(_instance->_prevStateL << 2) | curr];
+        _instance->_prevStateL = curr;
+    }
+
+    static void IRAM_ATTR isrRightTrampoline() {
+        if (!_instance) return;
+        uint32_t in1 = REG_READ(GPIO_IN1_REG);
+        uint8_t a = (in1 >> (PIN_ENC_R_A - 32)) & 1;
+        uint8_t b = (in1 >> (PIN_ENC_R_B - 32)) & 1;
+        uint8_t curr = (a << 1) | b;
+        _instance->_encRightRaw += QEM[(_instance->_prevStateR << 2) | curr];
+        _instance->_prevStateR = curr;
+    }
+
+    void imuWriteReg(uint8_t reg, uint8_t val) {
+        Wire.beginTransmission(_imuAddr);
+        Wire.write(reg);
+        Wire.write(val);
+        Wire.endTransmission();
+    }
+
+    uint8_t imuReadReg(uint8_t reg) {
+        Wire.beginTransmission(_imuAddr);
+        Wire.write(reg);
+        Wire.endTransmission(false);
+        if (Wire.requestFrom(_imuAddr, (uint8_t)1) != 1) return 0;
+        return Wire.read();
+    }
+
+    bool readGyroZRaw(int16_t &rawOut) {
+        Wire.beginTransmission(_imuAddr);
+        Wire.write(0x26);
+        if (Wire.endTransmission(false) != 0) return false;
+        if (Wire.requestFrom(_imuAddr, (uint8_t)2) != 2) return false;
+        uint8_t lo = Wire.read();
+        uint8_t hi = Wire.read();
+        rawOut = (int16_t)((hi << 8) | lo);
+        return true;
+    }
+
+    void initIMUHardware() {
+        _imuAddr = 0x6B;
+        if (imuReadReg(0x0F) != 0x6C) {
+            _imuAddr = 0x6A;
+            if (imuReadReg(0x0F) != 0x6C) {
+                imuFound = false;
+                return;
+            }
+        }
+        imuWriteReg(0x12, 0x01); // SW_RESET
+        delay(50);
+        imuWriteReg(0x12, 0x44); // BDU=1, IF_INC=1
+        imuWriteReg(0x10, 0x00); // Accel Power-Down (saves power; only Gyro Z needed)
+        imuWriteReg(0x11, 0x68); // Gyro 416 Hz, ±1000 dps (0.035 dps/LSB)
+        delay(100);
+        imuFound = true;
+        _lastImuUs = micros();
+    }
+};
+
+Sensors* Sensors::_instance = nullptr;
+constexpr int8_t Sensors::QEM[16];
