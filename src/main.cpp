@@ -19,28 +19,20 @@ Preferences  prefs;
 BotState       botState = STATE_IDLE;
 BotParams      params   = { DEFAULT_KP, DEFAULT_KI, DEFAULT_KD, DEFAULT_BASE_PWM, DEFAULT_MAX_PWM, DEFAULT_LINE_MODE };
 SubsystemFlags flags    = { true, true, true, true, false };
+bool           nvsSaved = false;
+uint16_t       paramRev = 1;
 
 char statusMsg[48]   = "Ready. Press START or GPIO 5.";
 char lastTestMsg[64] = "Last Turn / Distance Test: --";
 
-// Chained calibration flags (START AUTO -> IMU -> IR -> PID)
-bool chainIrAfterImu   = false;
-bool chainPidAfterIr   = false;
-
-// IR Auto-Sweep State Machine
-enum IrSweepStep : uint8_t {
-    SWEEP_FWD = 0,
-    SWEEP_PLUS90,
-    SWEEP_MINUS180,
-    SWEEP_RETURN0,
-    SWEEP_BACK
-};
-IrSweepStep sweepStep = SWEEP_FWD;
-float       sweepBaseYaw = 0.0f;
-uint32_t    lastIrCalSampleMs = 0;
+// Chained calibration flags (START AUTO -> IMU -> 360 IR -> PID)
+bool     chainIrAfterImu   = false;
+bool     chainPidAfterIr   = false;
+float    sweepBaseYaw      = 0.0f;
+uint32_t lastIrCalSampleMs = 0;
 
 // Thread-safe sync between Core 0 (Dashboard) and Core 1 (Control)
-portMUX_TYPE  syncMux = portMUX_INITIALIZER_UNLOCKED;
+portMUX_TYPE  syncMux    = portMUX_INITIALIZER_UNLOCKED;
 BotCommand    pendingCmd = { CMD_NONE };
 TelemetryData sharedTel  = {};
 
@@ -70,7 +62,7 @@ void dashboardGetTelemetry(TelemetryData &out) {
 }
 #endif
 
-// ==================== HELPERS ====================
+// ==================== HELPERS & NVS FLASH ====================
 void setStatus(const char *msg) {
     strncpy(statusMsg, msg, sizeof(statusMsg) - 1);
     statusMsg[sizeof(statusMsg) - 1] = '\0';
@@ -80,19 +72,30 @@ void setLedHardware(bool on) {
     digitalWrite(PIN_LED3, on ? HIGH : LOW);
 }
 
+void applyCodeDefaults() {
+    params = { DEFAULT_KP, DEFAULT_KI, DEFAULT_KD, DEFAULT_BASE_PWM, DEFAULT_MAX_PWM, DEFAULT_LINE_MODE };
+}
+
 void loadParamsNVS() {
     prefs.begin("projectx", true);
-    params.kp       = prefs.getFloat("kp",   DEFAULT_KP);
-    params.ki       = prefs.getFloat("ki",   DEFAULT_KI);
-    params.kd       = prefs.getFloat("kd",   DEFAULT_KD);
-    params.basePwm  = prefs.getShort("base", DEFAULT_BASE_PWM);
-    params.maxPwm   = prefs.getShort("max",  DEFAULT_MAX_PWM);
-    params.lineMode = prefs.getUChar("lm",   DEFAULT_LINE_MODE);
+    nvsSaved = prefs.getBool("saved", false);
+    if (nvsSaved) {
+        params.kp       = prefs.getFloat("kp",   DEFAULT_KP);
+        params.ki       = prefs.getFloat("ki",   DEFAULT_KI);
+        params.kd       = prefs.getFloat("kd",   DEFAULT_KD);
+        params.basePwm  = prefs.getShort("base", DEFAULT_BASE_PWM);
+        params.maxPwm   = prefs.getShort("max",  DEFAULT_MAX_PWM);
+        params.lineMode = prefs.getUChar("lm",   DEFAULT_LINE_MODE);
+    } else {
+        applyCodeDefaults();
+    }
     prefs.end();
+    paramRev++;
 }
 
 void saveParamsNVS() {
     prefs.begin("projectx", false);
+    prefs.putBool("saved", true);
     prefs.putFloat("kp",   params.kp);
     prefs.putFloat("ki",   params.ki);
     prefs.putFloat("kd",   params.kd);
@@ -100,7 +103,19 @@ void saveParamsNVS() {
     prefs.putShort("max",  params.maxPwm);
     prefs.putUChar("lm",   params.lineMode);
     prefs.end();
+    nvsSaved = true;
+    paramRev++;
     setStatus("Params saved to ESP32 Flash!");
+}
+
+void clearParamsNVS() {
+    prefs.begin("projectx", false);
+    prefs.clear();
+    prefs.end();
+    nvsSaved = false;
+    applyCodeDefaults();
+    paramRev++;
+    setStatus("Flash cleared! Using code defaults.");
 }
 
 void applyFlags(const SubsystemFlags &f) {
@@ -141,31 +156,23 @@ void beginIrAutoCalib(bool doPidNext) {
         setStatus("Enable IR & Motors toggles first!");
         return;
     }
-    // Auto-calibrate IMU first if not calibrated yet (needed for +90 / -180 sweep)
     if (!sensors.imuCalibrated) {
         if (flags.imuOn && sensors.imuFound) {
             beginImuCalib(true, doPidNext);
             return;
         }
-        setStatus("Enable IMU toggle for auto-sweep!");
+        setStatus("Enable IMU toggle for 360 deg calib!");
         return;
     }
     motors.stop();
     chainPidAfterIr = doPidNext;
     sensors.resetIrCalibration();
-    sensors.resetEncoders();
     sweepBaseYaw = sensors.yawDeg;
     lastIrCalSampleMs = 0;
 
-    if (flags.encOn) {
-        sweepStep = SWEEP_FWD;
-        motors.startDist(IR_CALIB_FWD_MM, sweepBaseYaw, DIST_TEST_PWM);
-        setStatus("IR Calib: +15mm forward...");
-    } else {
-        sweepStep = SWEEP_PLUS90;
-        motors.startTurn(sweepBaseYaw, 90.0f, IR_CALIB_TURN_PWM);
-        setStatus("IR Calib: Sweeping +90 deg...");
-    }
+    // Pure 360-degree in-place rotation right on the line (no forward/back move)
+    motors.startTurn(sweepBaseYaw, IR_CALIB_TURN_DEG, IR_CALIB_TURN_PWM, IR_CALIB_TIMEOUT_MS);
+    setStatus("IR Calib: Spinning 360 deg...");
     botState = STATE_CALIB_IR;
 }
 
@@ -180,12 +187,10 @@ void beginPidRun() {
 }
 
 void triggerStartButton() {
-    // If already busy -> immediate E-STOP
     if (botState != STATE_IDLE && botState != STATE_ESTOP) {
         emergencyStop("Stopped by START/Button");
         return;
     }
-    // If uncalibrated -> auto IMU calib -> IR auto-sweep -> PID Run
     if (!sensors.imuCalibrated || !sensors.irCalibrated) {
         if (!sensors.imuCalibrated) beginImuCalib(true, true);
         else                        beginIrAutoCalib(true);
@@ -226,7 +231,7 @@ void processCommand(const BotCommand &cmd) {
             if (!flags.imuOn || !flags.motorOn || !sensors.imuFound) {
                 setStatus("Enable IMU & Motors for turn test!");
             } else {
-                motors.startTurn(sensors.yawDeg, cmd.value, TURN_TEST_MAX_PWM);
+                motors.startTurn(sensors.yawDeg, cmd.value, TURN_TEST_MAX_PWM, 4500);
                 botState = STATE_TURN_TEST;
                 snprintf(statusMsg, sizeof(statusMsg), "Turning %+.0f deg...", cmd.value);
             }
@@ -253,17 +258,19 @@ void processCommand(const BotCommand &cmd) {
             saveParamsNVS();
             break;
         case CMD_RESET_NVS:
-            params = { DEFAULT_KP, DEFAULT_KI, DEFAULT_KD, DEFAULT_BASE_PWM, DEFAULT_MAX_PWM, DEFAULT_LINE_MODE };
-            saveParamsNVS();
-            setStatus("Defaults restored & saved");
+            applyCodeDefaults();
+            paramRev++;
+            setStatus("Code defaults loaded (not saved)");
+            break;
+        case CMD_CLEAR_NVS:
+            clearParamsNVS();
             break;
         default: break;
     }
 }
 
-// ==================== IR AUTO-SWEEP STEPPER ====================
-void runIrSweepStateMachine() {
-    // Sample QTR calibration every 30ms without stalling IMU
+// ==================== 360-DEG IR CALIBRATION STEPPER ====================
+void runIr360Calibration() {
     if (millis() - lastIrCalSampleMs >= 30) {
         lastIrCalSampleMs = millis();
         sensors.updateIMU();
@@ -273,68 +280,26 @@ void runIrSweepStateMachine() {
     }
 
     bool timedOut = false;
-    float dL, dR, dAvg;
-    sensors.getDistancesMM(dL, dR, dAvg);
+    if (motors.stepTurn(sensors.yawDeg, sensors.gyroZ_dps, timedOut)) {
+        motors.stop();
+        sensors.finishIrCalibration();
+        setLedHardware(flags.ledOn);
 
-    switch (sweepStep) {
-        case SWEEP_FWD:
-            if (motors.stepDist(dAvg, sensors.yawDeg, true, timedOut)) {
-                sweepStep = SWEEP_PLUS90;
-                motors.startTurn(sweepBaseYaw, +90.0f, IR_CALIB_TURN_PWM);
-                setStatus("IR Calib: Sweeping +90 deg...");
-            }
-            break;
+        float turned = sensors.yawDeg - sweepBaseYaw;
+        if (!timedOut) {
+            // Wrap yaw back cleanly near 0 deg after completing 360 spin
+            sensors.yawDeg -= IR_CALIB_TURN_DEG;
+        }
+        snprintf(lastTestMsg, sizeof(lastTestMsg), "IR 360 Calib %s | Rotated: %.1f deg",
+                 timedOut ? "TIMEOUT" : "OK", turned);
 
-        case SWEEP_PLUS90:
-            if (motors.stepTurn(sensors.yawDeg, sensors.gyroZ_dps, timedOut)) {
-                sweepStep = SWEEP_MINUS180;
-                // From +90 deg sweep full -180 deg to -90 deg
-                motors.startTurn(sensors.yawDeg, -180.0f, IR_CALIB_TURN_PWM);
-                setStatus("IR Calib: Sweeping -180 deg...");
-            }
-            break;
-
-        case SWEEP_MINUS180:
-            if (motors.stepTurn(sensors.yawDeg, sensors.gyroZ_dps, timedOut)) {
-                sweepStep = SWEEP_RETURN0;
-                // Return smoothly back to original 0 deg heading
-                motors.startTurn(sensors.yawDeg, sweepBaseYaw - sensors.yawDeg, IR_CALIB_TURN_PWM);
-                setStatus("IR Calib: Returning to 0 deg...");
-            }
-            break;
-
-        case SWEEP_RETURN0:
-            if (motors.stepTurn(sensors.yawDeg, sensors.gyroZ_dps, timedOut)) {
-                if (flags.encOn) {
-                    sweepStep = SWEEP_BACK;
-                    sensors.resetEncoders();
-                    motors.startDist(-IR_CALIB_FWD_MM, sweepBaseYaw, DIST_TEST_PWM);
-                    setStatus("IR Calib: Returning -15mm...");
-                } else {
-                    motors.stop();
-                    sensors.finishIrCalibration();
-                    setLedHardware(flags.ledOn);
-                    if (chainPidAfterIr) { chainPidAfterIr = false; beginPidRun(); }
-                    else { botState = STATE_IDLE; setStatus("IR Calibrated!"); }
-                }
-            }
-            break;
-
-        case SWEEP_BACK:
-            if (motors.stepDist(dAvg, sensors.yawDeg, true, timedOut)) {
-                motors.stop();
-                sensors.finishIrCalibration();
-                sensors.resetEncoders();
-                setLedHardware(flags.ledOn);
-                if (chainPidAfterIr) {
-                    chainPidAfterIr = false;
-                    beginPidRun();
-                } else {
-                    botState = STATE_IDLE;
-                    setStatus("IR + IMU Calibrated & Ready!");
-                }
-            }
-            break;
+        if (chainPidAfterIr) {
+            chainPidAfterIr = false;
+            beginPidRun();
+        } else {
+            botState = STATE_IDLE;
+            setStatus(timedOut ? "IR Calib timed out!" : "IR 360 Calibrated & Ready!");
+        }
     }
 }
 
@@ -354,6 +319,8 @@ void publishTelemetry() {
     sharedTel.irCalibrated  = sensors.irCalibrated;
     sharedTel.imuCalibrated = sensors.imuCalibrated;
     sharedTel.imuFound      = sensors.imuFound;
+    sharedTel.nvsSaved      = nvsSaved;
+    sharedTel.paramRev      = paramRev;
     memcpy(sharedTel.irVal, sensors.irVal, sizeof(sharedTel.irVal));
     memcpy(sharedTel.irMin, mn, sizeof(mn));
     memcpy(sharedTel.irMax, mx, sizeof(mx));
@@ -396,7 +363,6 @@ void setup() {
     #if ENABLE_DASHBOARD
         dashboardBegin();
     #else
-        // Competition Day: Radio completely disabled
         WiFi.mode(WIFI_OFF);
         btStop();
         Serial.println("COMPETITION MODE: Wi-Fi & BT OFF");
@@ -415,7 +381,7 @@ void loop() {
     }
     lastBtnRaw = nowBtn;
 
-    // 2. Fetch Dashboard Commands (non-blocking)
+    // 2. Fetch Dashboard Commands
     BotCommand cmd = { CMD_NONE };
     portENTER_CRITICAL(&syncMux);
     if (pendingCmd.type != CMD_NONE) {
@@ -425,7 +391,7 @@ void loop() {
     portEXIT_CRITICAL(&syncMux);
     if (cmd.type != CMD_NONE) processCommand(cmd);
 
-    // 3. Fixed-Rate Control Loop (250 Hz = 4000 us on Core 1)
+    // 3. Fixed-Rate Control Loop (250 Hz on Core 1)
     uint32_t nowUs = micros();
     if (nowUs - lastLoopUs < CONTROL_DT_US) return;
     float dtSec = (nowUs - lastLoopUs) * 1e-6f;
@@ -438,7 +404,7 @@ void loop() {
         lastHzMs = millis();
     }
 
-    // 4. Sensor Updates (only enabled subsystems run!)
+    // 4. Sensor Updates & Active State
     sensors.updateVelocity();
 
     if (botState == STATE_CALIB_IMU) {
@@ -457,7 +423,7 @@ void loop() {
         }
     } else if (botState == STATE_CALIB_IR) {
         sensors.updateIMU();
-        runIrSweepStateMachine();
+        runIr360Calibration();
     } else {
         sensors.updateIMU();
         sensors.updateIR(params.lineMode);
@@ -490,7 +456,7 @@ void loop() {
         }
     }
 
-    // 5. Push Telemetry Snapshot every 30ms (~33 Hz) for Core 0 Dashboard
+    // 5. Publish Telemetry Snapshot (~33 Hz)
     if (millis() - lastTelMs >= 30) {
         lastTelMs = millis();
         publishTelemetry();

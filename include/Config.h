@@ -7,9 +7,6 @@
 #define ENABLE_DASHBOARD        1
 
 // ==================== 1. HARDWARE PINOUT (ZERO COLLISION) ====================
-// Pololu QTRX-8RC Reflectance Sensor Array (Digital RC - 100% Wi-Fi Safe)
-// VCC -> 3.3V, GND -> GND | ODD & EVEN disconnected (floating = LEDs ON)
-// Connect ONLY Pololu ODD pins: 15 (Leftmost) ---> 1 (Rightmost)
 #define IR_SENSOR_COUNT         8
 #define QTRX_TIMEOUT_US         2500
 
@@ -48,7 +45,7 @@ static const uint8_t IR_PINS[IR_SENSOR_COUNT] = {
 #define PIN_LED3                2       // GPIO 2 -> 220/330 Ohm -> RED LED+ -> GND
 #define PIN_KEY3                5       // Push Button: GPIO 5 <-> GND (INPUT_PULLUP)
 
-// ==================== 2. POLARITY FLAGS (Naya TB lagne par verify karna) ====================
+// ==================== 2. POLARITY FLAGS ====================
 #define LEFT_MOTOR_DIR          1       // Forward ulta ho toh -1 karo
 #define RIGHT_MOTOR_DIR         1       // Forward ulta ho toh -1 karo
 #define ENC_L_DIR               1       // Forward par negative ticks aayein toh -1 karo
@@ -67,22 +64,24 @@ static const uint8_t IR_PINS[IR_SENSOR_COUNT] = {
 #define TRACK_LINE_BLACK        1
 #define DEFAULT_LINE_MODE       TRACK_LINE_WHITE
 
-#define INCH_FORWARD_MM         15.0f   // Branch continuity verification distance
-#define END_ZONE_MM             50.0f   // Solid finish pad confirmation distance
-#define DEAD_END_MM             10.0f   // Dead-end confirmation distance
-#define WHEEL_CENTER_OFFSET_MM  35.0f   // Distance from QTRX bar to wheel axle
+#define INCH_FORWARD_MM         15.0f
+#define END_ZONE_MM             50.0f
+#define DEAD_END_MM             10.0f
+#define WHEEL_CENTER_OFFSET_MM  35.0f
 
-// Auto IR Calibration Sweep Constants
-#define IR_CALIB_FWD_MM         15.0f   // Pehle 15mm aage jaakar +90 / -180 sweep karega
-#define IR_CALIB_TURN_PWM       95      // Smooth sweep speed
-#define DIST_TEST_PWM           115     // Encoder distance test max speed
-#define TURN_TEST_MAX_PWM       135     // IMU turn test max speed
+// Auto IR Calibration (Pure 360-deg In-Place Spin)
+#define IR_CALIB_TURN_DEG       360.0f  // Full 360 deg spin on the line
+#define IR_CALIB_TURN_PWM       95      // Smooth spin speed
+#define IR_CALIB_TIMEOUT_MS     9000    // Safe timeout for full 360 deg turn
 
-// ==================== 4. WIRELESS & PID PARAMETERS ====================
+#define DIST_TEST_PWM           115
+#define TURN_TEST_MAX_PWM       135
+
+// ==================== 4. WIRELESS & PID DEFAULTS ====================
 #define WIFI_AP_SSID            "LMS_PROJECTX_AP"
 #define WIFI_AP_PASS            "projectx123"
 
-#define CONTROL_LOOP_HZ         250     // Fixed 4ms control loop on Core 1
+#define CONTROL_LOOP_HZ         250
 #define CONTROL_DT_US           (1000000UL / CONTROL_LOOP_HZ)
 
 #define DEFAULT_KP              0.025f
@@ -125,6 +124,8 @@ struct TelemetryData {
     bool           irCalibrated;
     bool           imuCalibrated;
     bool           imuFound;
+    bool           nvsSaved;
+    uint16_t       paramRev;
     uint16_t       irVal[IR_SENSOR_COUNT];
     uint16_t       irMin[IR_SENSOR_COUNT];
     uint16_t       irMax[IR_SENSOR_COUNT];
@@ -137,9 +138,9 @@ struct TelemetryData {
     float          distL;
     float          distR;
     float          distAvg;
-    float          velL;      // mm/s
-    float          velR;      // mm/s
-    float          velAvg;    // mm/s
+    float          velL;
+    float          velR;
+    float          velAvg;
     int16_t        pwmL;
     int16_t        pwmR;
     float          pTerm;
@@ -166,7 +167,8 @@ enum CmdType : uint8_t {
     CMD_SET_PARAMS,
     CMD_SET_FLAGS,
     CMD_SAVE_NVS,
-    CMD_RESET_NVS
+    CMD_RESET_NVS,
+    CMD_CLEAR_NVS
 };
 
 struct BotCommand {

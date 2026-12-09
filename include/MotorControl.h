@@ -61,7 +61,6 @@ public:
     void stepLinePID(int16_t error, float dtSec, const BotParams &p) {
         if (!_enabled) { stop(); return; }
 
-        // Normalize dt to 4ms reference so DEFAULT_KD (0.180) scale stays intuitive
         float dtRef = max(dtSec / 0.004f, 0.25f);
 
         pTerm = p.kp * (float)error;
@@ -81,21 +80,23 @@ public:
     }
 
     // ---------- PRECISION IMU TURN CONTROLLER ----------
-    void startTurn(float currentYaw, float deltaDeg, int maxPwm = TURN_TEST_MAX_PWM) {
-        _targetYaw    = currentYaw + deltaDeg;
-        _turnMaxPwm   = maxPwm;
+    void startTurn(float currentYaw, float deltaDeg,
+                   int maxPwm = TURN_TEST_MAX_PWM,
+                   uint32_t timeoutMs = 4500) {
+        _targetYaw     = currentYaw + deltaDeg;
+        _turnMaxPwm    = maxPwm;
+        _turnTimeoutMs = timeoutMs;
         _actionStartMs = millis();
         _settleStartMs = 0;
     }
 
     float getTargetYaw() const { return _targetYaw; }
 
-    // Returns true when settled or timed out (4.0s)
     bool stepTurn(float currentYaw, float gyroZ_dps, bool &timedOut) {
         timedOut = false;
         if (!_enabled) { stop(); return true; }
 
-        if (millis() - _actionStartMs > 4000) {
+        if (millis() - _actionStartMs > _turnTimeoutMs) {
             stop();
             timedOut = true;
             return true;
@@ -110,16 +111,13 @@ public:
         }
         _settleStartMs = 0;
 
-        // PD on angle with gyro rate damping
         float cmd = (err * 2.4f) - (gyroZ_dps * 0.14f);
         int pwm = constrain((int)roundf(cmd), -_turnMaxPwm, _turnMaxPwm);
 
-        // N20 stiction boost when close to target
         if (abs(pwm) < 62 && fabsf(err) > 1.2f) {
             pwm = (err > 0.0f) ? 62 : -62;
         }
 
-        // +err (turn right) => Left forward (+), Right reverse (-)
         setMotors(pwm, -pwm);
         return false;
     }
@@ -135,7 +133,6 @@ public:
 
     float getTargetDist() const { return _targetDistMm; }
 
-    // Returns true when settled or timed out (5.0s)
     bool stepDist(float currentDistMm, float currentYaw, bool useYawHold, bool &timedOut) {
         timedOut = false;
         if (!_enabled) { stop(); return true; }
@@ -175,6 +172,7 @@ private:
 
     float    _targetYaw = 0.0f;
     int      _turnMaxPwm = TURN_TEST_MAX_PWM;
+    uint32_t _turnTimeoutMs = 4500;
     float    _targetDistMm = 0.0f;
     float    _holdYaw = 0.0f;
     int      _distMaxPwm = DIST_TEST_PWM;
