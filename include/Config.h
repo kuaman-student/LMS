@@ -12,11 +12,11 @@
 
 static const uint8_t IR_PINS[IR_SENSOR_COUNT] = {
     23,  // Sensor 0 -> Pololu Pin 15 (Leftmost)
-    19,  // Sensor 1 -> Pololu Pin 13
-    18,  // Sensor 2 -> Pololu Pin 11
-    17,  // Sensor 3 -> Pololu Pin 9
-    16,  // Sensor 4 -> Pololu Pin 7
-    13,  // Sensor 5 -> Pololu Pin 5
+    13,  // Sensor 1 -> Pololu Pin 13
+    19,  // Sensor 2 -> Pololu Pin 11
+    18,  // Sensor 3 -> Pololu Pin 9
+    17,  // Sensor 4 -> Pololu Pin 7
+    16,  // Sensor 5 -> Pololu Pin 5
     4,   // Sensor 6 -> Pololu Pin 3
     15   // Sensor 7 -> Pololu Pin 1 (Rightmost)
 };
@@ -28,12 +28,12 @@ static const uint8_t IR_PINS[IR_SENSOR_COUNT] = {
 #define PIN_ENC_R_B             35
 
 // TB6612FNG Motor Driver (Tie STBY directly to 3.3V)
-#define PIN_PWMA                14
-#define PIN_AIN1                26
-#define PIN_AIN2                27
-#define PIN_PWMB                32
-#define PIN_BIN1                25
-#define PIN_BIN2                33
+#define PIN_PWMB                14
+#define PIN_BIN1               26
+#define PIN_BIN2                27
+#define PIN_PWMA                32
+#define PIN_AIN2                25
+#define PIN_AIN1                33
 
 // LSM6DSO 6-DOF IMU (Hardware I2C)
 #define PIN_I2C_SDA             21
@@ -47,7 +47,7 @@ static const uint8_t IR_PINS[IR_SENSOR_COUNT] = {
 
 // ==================== 2. POLARITY FLAGS ====================
 #define LEFT_MOTOR_DIR          1       // Forward ulta ho toh -1 karo
-#define RIGHT_MOTOR_DIR         1       // Forward ulta ho toh -1 karo
+#define RIGHT_MOTOR_DIR         -1       // Forward ulta ho toh -1 karo
 #define ENC_L_DIR               1       // Forward par negative ticks aayein toh -1 karo
 #define ENC_R_DIR               1       // Forward par negative ticks aayein toh -1 karo
 #define YAW_SIGN                1.0f    // Right turn par +90 chahiye; agar -90 aaye toh -1.0f karo

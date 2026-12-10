@@ -295,32 +295,12 @@ private:
 
     static Sensors* _instance;
 
-    static constexpr int8_t QEM[16] = {
-        0,  1, -1,  0,
-       -1,  0,  0,  1,
-        1,  0,  0, -1,
-        0, -1,  1,  0
-    };
+    // 4x Quadrature Encoder State Transition Matrix (defined in DRAM below)
+    static const int8_t QEM[16];
 
-    static void IRAM_ATTR isrLeftTrampoline() {
-        if (!_instance) return;
-        uint32_t in1 = REG_READ(GPIO_IN1_REG);
-        uint8_t a = (in1 >> (PIN_ENC_L_A - 32)) & 1;
-        uint8_t b = (in1 >> (PIN_ENC_L_B - 32)) & 1;
-        uint8_t curr = (a << 1) | b;
-        _instance->_encLeftRaw += QEM[(_instance->_prevStateL << 2) | curr];
-        _instance->_prevStateL = curr;
-    }
-
-    static void IRAM_ATTR isrRightTrampoline() {
-        if (!_instance) return;
-        uint32_t in1 = REG_READ(GPIO_IN1_REG);
-        uint8_t a = (in1 >> (PIN_ENC_R_A - 32)) & 1;
-        uint8_t b = (in1 >> (PIN_ENC_R_B - 32)) & 1;
-        uint8_t curr = (a << 1) | b;
-        _instance->_encRightRaw += QEM[(_instance->_prevStateR << 2) | curr];
-        _instance->_prevStateR = curr;
-    }
+    // Declared here, defined out-of-line in IRAM below (fixes Xtensa l32r linker error)
+    static void isrLeftTrampoline();
+    static void isrRightTrampoline();
 
     void imuWriteReg(uint8_t reg, uint8_t val) {
         Wire.beginTransmission(_imuAddr);
@@ -368,5 +348,32 @@ private:
     }
 };
 
+// ==================== OUT-OF-LINE STATIC & IRAM DEFINITIONS ====================
 Sensors* Sensors::_instance = nullptr;
-constexpr int8_t Sensors::QEM[16];
+
+DRAM_ATTR const int8_t Sensors::QEM[16] = {
+    0,  1, -1,  0,
+   -1,  0,  0,  1,
+    1,  0,  0, -1,
+    0, -1,  1,  0
+};
+
+void IRAM_ATTR Sensors::isrLeftTrampoline() {
+    if (!_instance) return;
+    uint32_t in1 = REG_READ(GPIO_IN1_REG);
+    uint8_t a = (in1 >> (PIN_ENC_L_A - 32)) & 1;
+    uint8_t b = (in1 >> (PIN_ENC_L_B - 32)) & 1;
+    uint8_t curr = (a << 1) | b;
+    _instance->_encLeftRaw += QEM[(_instance->_prevStateL << 2) | curr];
+    _instance->_prevStateL = curr;
+}
+
+void IRAM_ATTR Sensors::isrRightTrampoline() {
+    if (!_instance) return;
+    uint32_t in1 = REG_READ(GPIO_IN1_REG);
+    uint8_t a = (in1 >> (PIN_ENC_R_A - 32)) & 1;
+    uint8_t b = (in1 >> (PIN_ENC_R_B - 32)) & 1;
+    uint8_t curr = (a << 1) | b;
+    _instance->_encRightRaw += QEM[(_instance->_prevStateR << 2) | curr];
+    _instance->_prevStateR = curr;
+}
