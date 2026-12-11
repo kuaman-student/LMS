@@ -1,0 +1,309 @@
+#pragma once
+#include <Arduino.h>
+#include "Config.h"
+
+enum MoveResult : uint8_t { MOVE_RUNNING, MOVE_OK, MOVE_TIMEOUT, MOVE_WRONG_DIR, MOVE_NO_MOTION };
+
+class MotorControl {
+public:
+    int16_t pwmL = 0;
+    int16_t pwmR = 0;
+    float   pTerm = 0.0f;
+    float   iTerm = 0.0f;
+    float   dTerm = 0.0f;
+
+    void begin() {
+        pinMode(PIN_PWMA, OUTPUT);
+        pinMode(PIN_AIN1, OUTPUT);
+        pinMode(PIN_AIN2, OUTPUT);
+        pinMode(PIN_PWMB, OUTPUT);
+        pinMode(PIN_BIN1, OUTPUT);
+        pinMode(PIN_BIN2, OUTPUT);
+        stop();
+    }
+
+    void setEnabled(bool en) {
+        _enabled = en;
+        if (!en) stop();
+    }
+
+    // Freewheel stop (idle / E-stop)
+    void stop() {
+        pwmL = 0;
+        pwmR = 0;
+        digitalWrite(PIN_AIN1, LOW);
+        digitalWrite(PIN_AIN2, LOW);
+        analogWrite(PIN_PWMA, 0);
+        digitalWrite(PIN_BIN1, LOW);
+        digitalWrite(PIN_BIN2, LOW);
+        analogWrite(PIN_PWMB, 0);
+    }
+
+    // Active TB6612FNG Short-Brake (kills coasting overshoot)
+    void brake() {
+        pwmL = 0;
+        pwmR = 0;
+        digitalWrite(PIN_AIN1, HIGH);
+        digitalWrite(PIN_AIN2, HIGH);
+        analogWrite(PIN_PWMA, 0);
+        digitalWrite(PIN_BIN1, HIGH);
+        digitalWrite(PIN_BIN2, HIGH);
+        analogWrite(PIN_PWMB, 0);
+    }
+
+    void setMotors(int leftSpeed, int rightSpeed) {
+        if (!_enabled) {
+            stop();
+            return;
+        }
+        leftSpeed  = constrain(leftSpeed,  -255, 255);
+        rightSpeed = constrain(rightSpeed, -255, 255);
+        pwmL = (int16_t)leftSpeed;
+        pwmR = (int16_t)rightSpeed;
+
+        driveOne(PIN_AIN1, PIN_AIN2, PIN_PWMA, leftSpeed  * LEFT_MOTOR_DIR);
+        driveOne(PIN_BIN1, PIN_BIN2, PIN_PWMB, rightSpeed * RIGHT_MOTOR_DIR);
+    }
+
+    // ==================== 1. BASIC LINE PID ====================
+    void resetPID() {
+        _integral = 0.0f;
+        _lastErr  = 0.0f;
+        _dFilt    = 0.0f;
+        pTerm = iTerm = dTerm = 0.0f;
+    }
+
+    void stepLinePID(int16_t error, float dtSec, const BotParams &p) {
+        if (!_enabled) { stop(); return; }
+
+        float dtRef = max(dtSec / 0.004f, 0.25f); // normalized to 250 Hz
+
+        pTerm = p.kp * (float)error;
+
+        if (p.ki > 0.0f) {
+            _integral = constrain(_integral + ((float)error * dtSec), -3000.0f, 3000.0f);
+            iTerm = p.ki * _integral;
+        } else {
+            _integral = 0.0f;
+            iTerm = 0.0f;
+        }
+
+        float rawD = p.kd * (((float)error - _lastErr) / dtRef);
+        _dFilt = 0.60f * _dFilt + 0.40f * rawD;
+        dTerm = _dFilt;
+        _lastErr = (float)error;
+
+        float corr = pTerm + iTerm + dTerm;
+        int left  = constrain((int)roundf(p.basePwm + corr), -p.maxPwm, p.maxPwm);
+        int right = constrain((int)roundf(p.basePwm - corr), -p.maxPwm, p.maxPwm);
+        setMotors(left, right);
+    }
+
+    // ==================== 2. IMU TURN (gyro rate closed-loop) ====================
+    void startTurn(float currentYaw, float deltaDeg, uint32_t timeoutMs = 6000) {
+        _startYaw      = currentYaw;
+        _targetYaw     = currentYaw + deltaDeg;
+        _turnDelta     = deltaDeg;
+        _turnTimeoutMs = timeoutMs;
+        beginMove();
+    }
+
+    float getTargetYaw() const { return _targetYaw; }
+    float getStartYaw() const { return _startYaw; }
+
+    // spinOnly = true -> constant speed sweep (IR calib), no settling at the end
+    MoveResult stepTurn(float currentYaw, float gyroZ_dps, float dtSec, bool spinOnly = false) {
+        if (!_enabled) { stop(); return MOVE_TIMEOUT; }
+        uint32_t elapsed = millis() - _actionStartMs;
+        float progress = (currentYaw - _startYaw) * (_turnDelta >= 0.0f ? 1.0f : -1.0f);
+
+        if (elapsed > _turnTimeoutMs) { brake(); return MOVE_TIMEOUT; }
+        if (progress < -20.0f)        { brake(); return MOVE_WRONG_DIR; }
+        if (elapsed > 1500 && fabsf(progress) < 5.0f && fabsf(_turnDelta) > 10.0f) {
+            brake(); return MOVE_NO_MOTION;
+        }
+
+        float err = _targetYaw - currentYaw;
+        float want;
+        if (spinOnly) {
+            if (progress >= fabsf(_turnDelta)) { brake(); return MOVE_OK; }
+            want = (_turnDelta > 0.0f) ? IR_CALIB_RATE_DPS : -IR_CALIB_RATE_DPS;
+        } else {
+            if (fabsf(err) <= TURN_TOL_DEG) {
+                brake();
+                _integ = 0.0f;
+                if (fabsf(gyroZ_dps) > 12.0f) _settleStartMs = 0;
+                else if (_settleStartMs == 0) _settleStartMs = millis();
+                else if (millis() - _settleStartMs >= 100) return MOVE_OK;
+                return MOVE_RUNNING;
+            }
+            _settleStartMs = 0;
+            want = constrain(err * 4.0f, -TURN_MAX_RATE_DPS, TURN_MAX_RATE_DPS);
+            if (fabsf(want) < TURN_MIN_RATE_DPS) want = (err > 0.0f) ? TURN_MIN_RATE_DPS : -TURN_MIN_RATE_DPS;
+        }
+
+        int pwm = ratePwm(want, gyroZ_dps, dtSec, TURN_FF_PWM, 0.25f, 1.5f, TURN_MAX_PWM);
+        setMotors(pwm, -pwm);
+        return MOVE_RUNNING;
+    }
+
+    // ==================== 3. ENCODER DISTANCE (velocity closed-loop) ====================
+    void startDist(float targetMm, float currentYaw) {
+        _targetDistMm = targetMm;
+        _holdYaw      = currentYaw;
+        _distTimeoutMs = 3000 + (uint32_t)(fabsf(targetMm) * 15.0f);
+        beginMove();
+    }
+
+    float getTargetDist() const { return _targetDistMm; }
+
+    MoveResult stepDist(float currentDistMm, float distL, float distR,
+                        float velAvg_mms, float currentYaw, bool useYawHold, float dtSec) {
+        if (!_enabled) { stop(); return MOVE_TIMEOUT; }
+        if (fabsf(_targetDistMm) < 0.5f) { stop(); return MOVE_OK; }
+        uint32_t elapsed = millis() - _actionStartMs;
+
+        if (elapsed > _distTimeoutMs) { brake(); return MOVE_TIMEOUT; }
+        // A dead encoder would otherwise make the bot run away
+        if (elapsed > 1200 && fabsf(_targetDistMm) > 10.0f &&
+            (fabsf(distL) < 2.0f || fabsf(distR) < 2.0f)) {
+            brake(); return MOVE_NO_MOTION;
+        }
+
+        float err = _targetDistMm - currentDistMm;
+        if (fabsf(err) <= DIST_TOL_MM) {
+            brake();
+            _integ = 0.0f;
+            if (fabsf(velAvg_mms) > 20.0f) _settleStartMs = 0;
+            else if (_settleStartMs == 0) _settleStartMs = millis();
+            else if (millis() - _settleStartMs >= 100) return MOVE_OK;
+            return MOVE_RUNNING;
+        }
+        _settleStartMs = 0;
+
+        float want = constrain(err * 4.0f, -DIST_MAX_VEL, DIST_MAX_VEL);
+        if (fabsf(want) < DIST_MIN_VEL) want = (err > 0.0f) ? DIST_MIN_VEL : -DIST_MIN_VEL;
+        int base = ratePwm(want, velAvg_mms, dtSec, DIST_FF_PWM, 0.20f, 1.2f, DIST_MAX_PWM);
+
+        float corr = useYawHold ? (_holdYaw - currentYaw) * 3.0f : (distR - distL) * 3.0f;
+        corr = constrain(corr, -35.0f, 35.0f);
+
+        setMotors((int)roundf(base + corr), (int)roundf(base - corr));
+        return MOVE_RUNNING;
+    }
+
+    // ==================== 4. ROTATE TO CENTER ON LINE ====================
+    void startCenterLine() {
+        _actionStartMs = millis();
+        _settleStartMs = 0;
+        _lossStartMs   = 0;
+    }
+
+    bool stepCenterLine(bool lineDetected, int16_t irErr,
+                        float gyroZ_dps, bool useGyro,
+                        bool &failed, const char *&failReason) {
+        failed = false;
+        failReason = nullptr;
+        if (!_enabled) { stop(); return true; }
+
+        if (millis() - _actionStartMs > 3500) {
+            brake();
+            stop();
+            failed = true;
+            failReason = "Center timeout";
+            return true;
+        }
+
+        if (!lineDetected) {
+            if (_lossStartMs == 0) _lossStartMs = millis();
+            if (millis() - _lossStartMs >= 150) {
+                brake();
+                stop();
+                failed = true;
+                failReason = "Line lost while centering";
+                return true;
+            }
+            brake();
+            return false;
+        }
+        _lossStartMs = 0;
+
+        // Centered on sensors 3 & 4
+        if (abs(irErr) <= 160 && (!useGyro || fabsf(gyroZ_dps) < 25.0f)) {
+            brake();
+            if (_settleStartMs == 0) _settleStartMs = millis();
+            if (millis() - _settleStartMs >= 80) {
+                stop();
+                return true;
+            }
+            return false;
+        }
+        _settleStartMs = 0;
+
+        // Rotate in place toward line (irErr > 0 -> line on right -> rotate right)
+        float cmd = ((float)irErr * 0.028f) - (useGyro ? (gyroZ_dps * 0.12f) : 0.0f);
+        int pwm = constrain((int)roundf(cmd), -CENTER_MAX_PWM, CENTER_MAX_PWM);
+
+        if (abs(pwm) < CENTER_MIN_PWM && (!useGyro || fabsf(gyroZ_dps) < 20.0f)) {
+            pwm = (irErr > 0) ? CENTER_MIN_PWM : -CENTER_MIN_PWM;
+        }
+
+        setMotors(pwm, -pwm);
+        return false;
+    }
+
+private:
+    bool  _enabled = true;
+    float _integral = 0.0f;
+    float _lastErr  = 0.0f;
+    float _dFilt    = 0.0f;
+
+    float    _startYaw = 0.0f;
+    float    _targetYaw = 0.0f;
+    float    _turnDelta = 0.0f;
+    uint32_t _turnTimeoutMs = 6000;
+
+    float    _targetDistMm = 0.0f;
+    float    _holdYaw = 0.0f;
+    uint32_t _distTimeoutMs = 6000;
+
+    float    _integ = 0.0f;
+    float    _lastWant = 0.0f;
+
+    uint32_t _actionStartMs = 0;
+    uint32_t _settleStartMs = 0;
+    uint32_t _lossStartMs   = 0;
+
+    void beginMove() {
+        _actionStartMs = millis();
+        _settleStartMs = 0;
+        _integ = 0.0f;
+        _lastWant = 0.0f;
+    }
+
+    // FF + P + I on speed: if the wheels stall, PWM keeps rising until they move
+    int ratePwm(float want, float actual, float dtSec, int ff, float kp, float ki, int maxPwm) {
+        if (want * _lastWant < 0.0f) _integ = 0.0f; // direction reversed
+        _lastWant = want;
+        float e = want - actual;
+        _integ = constrain(_integ + ki * e * dtSec, -(float)maxPwm, (float)maxPwm);
+        float out = (want > 0.0f ? ff : -ff) + kp * e + _integ;
+        return constrain((int)roundf(out), -maxPwm, maxPwm);
+    }
+
+    void driveOne(int in1, int in2, int pwmPin, int speed) {
+        if (speed > 0) {
+            digitalWrite(in1, HIGH);
+            digitalWrite(in2, LOW);
+            analogWrite(pwmPin, speed);
+        } else if (speed < 0) {
+            digitalWrite(in1, LOW);
+            digitalWrite(in2, HIGH);
+            analogWrite(pwmPin, -speed);
+        } else {
+            digitalWrite(in1, LOW);
+            digitalWrite(in2, LOW);
+            analogWrite(pwmPin, 0);
+        }
+    }
+};

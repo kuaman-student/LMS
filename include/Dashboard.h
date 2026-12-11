@@ -1,644 +1,555 @@
+// Dashboard.h
 #pragma once
-#include "Config.h"
-
-#if ENABLE_DASHBOARD
+#include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include "Config.h"
 
-void dashboardPushCommand(const BotCommand &cmd);
-void dashboardGetTelemetry(TelemetryData &out);
+// Queue & telemetry callbacks wired by main.cpp
+using EnqueueCmdFn  = bool (*)(const BotCommand &cmd);
+using CopyTelemFn   = void (*)(TelemetryData &out);
+using CopyLogsFn    = void (*)(char *dst, size_t dstLen, uint16_t &outRev);
+using ClearLogsFn   = void (*)();
 
-static WebServer _dashServer(80);
-static char _jsonBuf[1536];
+class Dashboard {
+public:
+    void begin(EnqueueCmdFn enqFn, CopyTelemFn telemFn, CopyLogsFn logsFn, ClearLogsFn clearLogsFn) {
+        _enqueueCmd = enqFn;
+        _copyTelem  = telemFn;
+        _copyLogs   = logsFn;
+        _clearLogs  = clearLogsFn;
 
-static const char DASH_HTML[] PROGMEM = R"rawliteral(
+#if ENABLE_DASHBOARD
+        WiFi.mode(WIFI_AP);
+        WiFi.softAPConfig(
+            IPAddress(192, 168, 4, 1),
+            IPAddress(192, 168, 4, 1),
+            IPAddress(255, 255, 255, 0)
+        );
+        WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
+
+        _server.on("/",           HTTP_GET,  [this]() { handleRoot(); });
+        _server.on("/state",      HTTP_GET,  [this]() { handleState(); });
+        _server.on("/cmd",        HTTP_POST, [this]() { handleCmd(); });
+        _server.on("/logs/clear", HTTP_POST, [this]() { handleClearLogs(); });
+        _server.onNotFound([this]() { handleRoot(); });
+        _server.begin();
+
+        xTaskCreatePinnedToCore(
+            serverTaskTrampoline,
+            "DashTask",
+            6144,
+            this,
+            1,
+            &_taskHandle,
+            0
+        );
+#endif
+    }
+
+    String getApIpString() const {
+#if ENABLE_DASHBOARD
+        return WiFi.softAPIP().toString();
+#else
+        return "OFF";
+#endif
+    }
+
+private:
+    EnqueueCmdFn _enqueueCmd = nullptr;
+    CopyTelemFn  _copyTelem  = nullptr;
+    CopyLogsFn   _copyLogs   = nullptr;
+    ClearLogsFn  _clearLogs  = nullptr;
+
+#if ENABLE_DASHBOARD
+    WebServer    _server{80};
+    TaskHandle_t _taskHandle = nullptr;
+    char         _jsonBuf[4200] = {0};
+    char         _logBuf[1600]  = {0};
+
+    static void serverTaskTrampoline(void *arg) {
+        Dashboard *self = static_cast<Dashboard *>(arg);
+        for (;;) {
+            self->_server.handleClient();
+            vTaskDelay(pdMS_TO_TICKS(8));
+        }
+    }
+
+    static void jsonEscape(const char *src, char *dst, size_t dstLen) {
+        if (!dst || dstLen == 0) return;
+        size_t j = 0;
+        if (!src) { dst[0] = '\0'; return; }
+        for (size_t i = 0; src[i] != '\0' && j + 2 < dstLen; i++) {
+            char c = src[i];
+            if (c == '"' || c == '\\') {
+                dst[j++] = '\\';
+                dst[j++] = c;
+            } else if (c == '\n') {
+                dst[j++] = '\\';
+                dst[j++] = 'n';
+            } else if (c == '\r') {
+                dst[j++] = '\\';
+                dst[j++] = 'r';
+            } else if ((uint8_t)c >= 0x20) {
+                dst[j++] = c;
+            }
+        }
+        dst[j] = '\0';
+    }
+
+    bool postCmd(const BotCommand &cmd) {
+        if (!_enqueueCmd) return false;
+        return _enqueueCmd(cmd);
+    }
+
+    void handleClearLogs() {
+        if (_clearLogs) _clearLogs();
+        _server.send(200, "application/json", "{\"ok\":true}");
+    }
+
+    void handleState() {
+        TelemetryData t;
+        memset(&t, 0, sizeof(t));
+        if (_copyTelem) _copyTelem(t);
+
+        uint16_t logRev = 0;
+        if (_copyLogs) {
+            _copyLogs(_logBuf, sizeof(_logBuf), logRev);
+        } else {
+            _logBuf[0] = '\0';
+        }
+
+        char statusEsc[120], testEsc[140], jTypeEsc[48], jMoveEsc[32], jPhaseEsc[64];
+        char pRawEsc[104], pSolvedEsc[104], logsEsc[2000];
+
+        jsonEscape(t.statusMsg,  statusEsc,  sizeof(statusEsc));
+        jsonEscape(t.lastTestMsg,testEsc,    sizeof(testEsc));
+        jsonEscape(t.juncType,   jTypeEsc,   sizeof(jTypeEsc));
+        jsonEscape(t.juncMove,   jMoveEsc,   sizeof(jMoveEsc));
+        jsonEscape(t.juncPhase,  jPhaseEsc,  sizeof(jPhaseEsc));
+        jsonEscape(t.pathRaw,    pRawEsc,    sizeof(pRawEsc));
+        jsonEscape(t.pathSolved, pSolvedEsc, sizeof(pSolvedEsc));
+        jsonEscape(_logBuf,      logsEsc,    sizeof(logsEsc));
+
+        int n = snprintf(
+            _jsonBuf, sizeof(_jsonBuf),
+            "{"
+            "\"state\":%u,\"loopHz\":%u,"
+            "\"irCal\":%s,\"imuCal\":%s,\"imuFound\":%s,\"nvsSaved\":%s,\"line\":%s,"
+            "\"paramRev\":%u,\"logRev\":%u,"
+            "\"ir\":[%u,%u,%u,%u,%u,%u,%u,%u],"
+            "\"irMin\":[%u,%u,%u,%u,%u,%u,%u,%u],"
+            "\"irMax\":[%u,%u,%u,%u,%u,%u,%u,%u],"
+            "\"irPos\":%u,\"irErr\":%d,"
+            "\"yaw\":%.2f,\"gyroZ\":%.2f,"
+            "\"encL\":%ld,\"encR\":%ld,"
+            "\"distL\":%.1f,\"distR\":%.1f,\"distAvg\":%.1f,"
+            "\"velL\":%.1f,\"velR\":%.1f,\"velAvg\":%.1f,"
+            "\"pwmL\":%d,\"pwmR\":%d,"
+            "\"p\":%.4f,\"i\":%.4f,\"d\":%.4f,"
+            "\"flags\":{\"ir\":%s,\"imu\":%s,\"enc\":%s,\"motor\":%s,\"led\":%s},"
+            "\"params\":{\"kp\":%.5f,\"ki\":%.5f,\"kd\":%.5f,\"basePwm\":%d,\"maxPwm\":%d,\"lineMode\":%u},"
+            "\"status\":\"%s\",\"lastTest\":\"%s\","
+            "\"juncType\":\"%s\",\"juncMove\":\"%s\",\"juncPhase\":\"%s\","
+            "\"juncRaw\":%u,\"juncConf\":%u,\"juncAdvMm\":%.1f,"
+            "\"juncCount\":%u,\"juncFalse\":%u,"
+            "\"mazeMode\":%u,\"pathLen\":%u,\"replayIdx\":%u,"
+            "\"pathRaw\":\"%s\",\"pathSolved\":\"%s\","
+            "\"logs\":\"%s\""
+            "}",
+            t.state, t.loopHz,
+            t.irCalibrated ? "true" : "false",
+            t.imuCalibrated ? "true" : "false",
+            t.imuFound ? "true" : "false",
+            t.nvsSaved ? "true" : "false",
+            t.lineDetected ? "true" : "false",
+            t.paramRev, logRev,
+            t.irVal[0], t.irVal[1], t.irVal[2], t.irVal[3],
+            t.irVal[4], t.irVal[5], t.irVal[6], t.irVal[7],
+            t.irMin[0], t.irMin[1], t.irMin[2], t.irMin[3],
+            t.irMin[4], t.irMin[5], t.irMin[6], t.irMin[7],
+            t.irMax[0], t.irMax[1], t.irMax[2], t.irMax[3],
+            t.irMax[4], t.irMax[5], t.irMax[6], t.irMax[7],
+            t.irPos, (int)t.irErr,
+            t.yawDeg, t.gyroZ,
+            (long)t.encL, (long)t.encR,
+            t.distL, t.distR, t.distAvg,
+            t.velL, t.velR, t.velAvg,
+            (int)t.pwmL, (int)t.pwmR,
+            t.pTerm, t.iTerm, t.dTerm,
+            t.flags.irOn ? "true" : "false",
+            t.flags.imuOn ? "true" : "false",
+            t.flags.encOn ? "true" : "false",
+            t.flags.motorOn ? "true" : "false",
+            t.flags.ledOn ? "true" : "false",
+            t.params.kp, t.params.ki, t.params.kd,
+            (int)t.params.basePwm, (int)t.params.maxPwm, (unsigned)t.params.lineMode,
+            statusEsc, testEsc,
+            jTypeEsc, jMoveEsc, jPhaseEsc,
+            (unsigned)t.juncRaw, (unsigned)t.juncConf, t.juncAdvMm,
+            (unsigned)t.juncCount, (unsigned)t.juncFalseCount,
+            (unsigned)t.mazeMode, (unsigned)t.pathLen, (unsigned)t.replayIdx,
+            pRawEsc, pSolvedEsc,
+            logsEsc
+        );
+
+        if (n < 0 || n >= (int)sizeof(_jsonBuf)) {
+            _server.send(500, "application/json", "{\"error\":\"json_overflow\"}");
+            return;
+        }
+        _server.send(200, "application/json", _jsonBuf);
+    }
+
+    void handleCmd() {
+        if (!_server.hasArg("plain")) {
+            _server.send(400, "application/json", "{\"ok\":false,\"err\":\"no_body\"}");
+            return;
+        }
+        String body = _server.arg("plain");
+        String act  = extractJsonString(body, "action");
+
+        TelemetryData cur;
+        memset(&cur, 0, sizeof(cur));
+        if (_copyTelem) _copyTelem(cur);
+
+        BotCommand cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.params = cur.params;
+        cmd.flags  = cur.flags;
+        cmd.value  = extractJsonFloat(body, "value", 0.0f);
+
+        if (act == "run_pid") {
+            cmd.type = CMD_RUN_PID;
+        } else if (act == "center_line") {
+            cmd.type = CMD_CENTER_LINE;
+        } else if (act == "estop") {
+            cmd.type = CMD_ESTOP;
+        } else if (act == "calib_imu") {
+            cmd.type = CMD_CALIB_IMU;
+        } else if (act == "calib_ir") {
+            cmd.type = CMD_CALIB_IR;
+        } else if (act == "calib_both") {
+            cmd.type = CMD_CALIB_BOTH;
+        } else if (act == "zero_yaw") {
+            cmd.type = CMD_ZERO_YAW;
+        } else if (act == "zero_enc") {
+            cmd.type = CMD_ZERO_ENC;
+        } else if (act == "turn") {
+            cmd.type = CMD_TURN;
+        } else if (act == "dist") {
+            cmd.type = CMD_DIST;
+        } else if (act == "set_params") {
+            cmd.type          = CMD_SET_PARAMS;
+            cmd.params.kp     = extractJsonFloat(body, "kp", cmd.params.kp);
+            cmd.params.ki     = extractJsonFloat(body, "ki", cmd.params.ki);
+            cmd.params.kd     = extractJsonFloat(body, "kd", cmd.params.kd);
+            cmd.params.basePwm= (int16_t)extractJsonFloat(body, "basePwm", cmd.params.basePwm);
+            cmd.params.maxPwm = (int16_t)extractJsonFloat(body, "maxPwm", cmd.params.maxPwm);
+            cmd.params.lineMode = (uint8_t)extractJsonFloat(body, "lineMode", cmd.params.lineMode);
+        } else if (act == "set_flags") {
+            cmd.type        = CMD_SET_FLAGS;
+            cmd.flags.irOn  = extractJsonBool(body, "ir",    cmd.flags.irOn);
+            cmd.flags.imuOn = extractJsonBool(body, "imu",   cmd.flags.imuOn);
+            cmd.flags.encOn = extractJsonBool(body, "enc",   cmd.flags.encOn);
+            cmd.flags.motorOn = extractJsonBool(body, "motor", cmd.flags.motorOn);
+            cmd.flags.ledOn = extractJsonBool(body, "led",   cmd.flags.ledOn);
+        } else if (act == "save_nvs") {
+            cmd.type = CMD_SAVE_NVS;
+        } else if (act == "reset_nvs") {
+            cmd.type = CMD_RESET_NVS;
+        } else if (act == "clear_nvs") {
+            cmd.type = CMD_CLEAR_NVS;
+        } else if (act == "set_maze_mode") {
+            cmd.type  = CMD_SET_MAZE_MODE;
+            cmd.value = extractJsonFloat(body, "mode", 0.0f);
+        } else if (act == "clear_path") {
+            cmd.type  = CMD_CLEAR_PATH;
+            cmd.value = extractJsonFloat(body, "clearFlash", 0.0f);
+        } else {
+            _server.send(400, "application/json", "{\"ok\":false,\"err\":\"unknown_action\"}");
+            return;
+        }
+
+        bool ok = postCmd(cmd);
+        _server.send(ok ? 200 : 503, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false,\"err\":\"queue_full\"}");
+    }
+
+    static String extractJsonString(const String &src, const char *key) {
+        String pat = String("\"") + key + "\"";
+        int idx = src.indexOf(pat);
+        if (idx < 0) return "";
+        int colon = src.indexOf(':', idx + pat.length());
+        if (colon < 0) return "";
+        int q1 = src.indexOf('"', colon + 1);
+        if (q1 < 0) return "";
+        int q2 = src.indexOf('"', q1 + 1);
+        if (q2 < 0) return "";
+        return src.substring(q1 + 1, q2);
+    }
+
+    static float extractJsonFloat(const String &src, const char *key, float defVal) {
+        String pat = String("\"") + key + "\"";
+        int idx = src.indexOf(pat);
+        if (idx < 0) return defVal;
+        int colon = src.indexOf(':', idx + pat.length());
+        if (colon < 0) return defVal;
+        int start = colon + 1;
+        while (start < (int)src.length() && (src[start] == ' ' || src[start] == '\t')) start++;
+        int end = start;
+        while (end < (int)src.length() &&
+               (isDigit(src[end]) || src[end] == '-' || src[end] == '+' || src[end] == '.')) {
+            end++;
+        }
+        if (end <= start) return defVal;
+        return src.substring(start, end).toFloat();
+    }
+
+    static bool extractJsonBool(const String &src, const char *key, bool defVal) {
+        String pat = String("\"") + key + "\"";
+        int idx = src.indexOf(pat);
+        if (idx < 0) return defVal;
+        int colon = src.indexOf(':', idx + pat.length());
+        if (colon < 0) return defVal;
+        String tail = src.substring(colon + 1);
+        tail.trim();
+        if (tail.startsWith("true"))  return true;
+        if (tail.startsWith("false")) return false;
+        return defVal;
+    }
+
+    void handleRoot() {
+        static const char HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>ProjectX PID Tuner</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LMS ProjectX Control</title>
 <style>
-:root{--bg:#07090f;--card:#101422;--bdr:#1f2740;--txt:#e6edf7;--muted:#8896b3;--cyan:#00e5ff;--purp:#9b7bff;--amber:#ffb300;--red:#ff3b5c;--green:#00e676}
-*{box-sizing:border-box;font-family:system-ui,-apple-system,monospace}
-body{margin:0;background:var(--bg);color:var(--txt);padding:0 8px 14px}
-.topbar{position:sticky;top:0;z-index:50;background:rgba(7,9,15,.96);backdrop-filter:blur(6px);border-bottom:1px solid var(--bdr);padding:6px 8px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;margin:0 -8px 7px}
-.brand{font-weight:800;color:var(--cyan);font-size:14px;letter-spacing:.4px}
-.pill{padding:2px 8px;border-radius:99px;font-size:10px;font-weight:700;background:#1a2238;color:var(--cyan);display:inline-block}
-.pill.raw{background:#3a2b08;color:var(--amber)}
-.pill.cal{background:#093326;color:var(--green)}
-.pill.err{background:#3d0d18;color:var(--red)}
-.top-btns{display:flex;gap:6px;min-width:210px}
-/* Dense 3-Column Bento Grid */
-.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;max-width:1520px;margin:0 auto}
-.full{grid-column:1/-1}
-.card{background:var(--card);border:1px solid var(--bdr);border-radius:10px;padding:8px 9px;display:flex;flex-direction:column;justify-content:space-between}
-.chdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:11.5px;font-weight:700;color:#c9d6f0;gap:6px}
-button{border:none;border-radius:6px;padding:6px 8px;font-weight:700;font-size:11px;cursor:pointer;color:#07090f;background:var(--cyan);transition:opacity .12s;white-space:nowrap}
-button:active{opacity:.75}
-.btn-stop{background:var(--red);color:#fff;flex:1.2;font-size:12px;letter-spacing:.4px}
-.btn-start{background:var(--green);color:#07090f;flex:1;font-size:12px}
-.btn-sec{background:#1f2842;color:var(--txt)}
-.btn-purp{background:var(--purp);color:#07090f}
-.btn-amb{background:var(--amber);color:#07090f}
-.btn-danger{background:#3b1220;color:#ff6b84;border:1px solid #6b1d33}
-.row{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}
-.row button{flex:1;min-width:52px}
-/* Compact Toggles */
-.tgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}
-.tbox{background:#0b0f1b;border:1px solid var(--bdr);border-radius:6px;padding:4px 6px;display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:700}
-.sw{position:relative;width:34px;height:18px;flex-shrink:0}
-.sw input{opacity:0;width:0;height:0}
-.sl{position:absolute;inset:0;background:#26304d;border-radius:18px;transition:.18s;cursor:pointer}
-.sl:before{content:"";position:absolute;height:12px;width:12px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.18s}
-.sw input:checked+.sl{background:var(--cyan)}
-.sw input:checked+.sl:before{transform:translateX(16px)}
-/* Compact Compass */
-.compwrap{display:flex;align-items:center;justify-content:space-evenly;gap:8px}
-#compass{width:118px;height:118px;flex-shrink:0}
-.bignum{font-size:21px;font-weight:800;color:var(--cyan);line-height:1.1}
-.sub{font-size:10px;color:var(--muted)}
-/* Compact 8-in-1-Row IR Strip */
-.irgrid{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:5px;margin-top:5px}
-.irtile{background:#090c16;border:1px solid #1b2238;border-radius:7px;padding:4px 5px}
-.irtop{display:flex;justify-content:space-between;font-size:10px;margin-bottom:2px}
-.irsub{font-size:9px;color:var(--muted);text-align:right;margin-top:1px}
-canvas.irc{width:100%;height:34px;display:block}
-.posbar{position:relative;height:7px;background:#182036;border-radius:99px;margin:3px 0 4px}
-.posdot{position:absolute;top:-2.5px;width:12px;height:12px;border-radius:50%;background:var(--cyan);transform:translateX(-50%);left:50%}
-/* 2-Pane Compact PID Card */
-.pid-split{display:grid;grid-template-columns:1fr 1.35fr;gap:10px;align-items:start}
-.mbar-wrap{margin:4px 0}
-.mbar-bg{position:relative;height:10px;background:#161d30;border-radius:5px;overflow:hidden}
-.mbar-mid{position:absolute;left:50%;top:0;bottom:0;width:2px;background:#445275}
-.mbar-fill{position:absolute;top:0;bottom:0;background:var(--cyan)}
-.wavebox{background:#090c16;border:1px solid var(--bdr);border-radius:7px;padding:4px 7px;margin-top:6px}
-.wavehdr{display:flex;justify-content:space-between;align-items:center;font-size:10px;color:var(--muted);margin-bottom:2px}
-#errChart{width:100%;height:50px;display:block}
-.pidlist{display:flex;flex-direction:column;gap:5px}
-.prow{background:#0b0f1b;border:1px solid #1a2238;border-radius:7px;padding:4px 7px;display:grid;grid-template-columns:76px 24px 1fr 24px 66px;align-items:center;gap:5px}
-.plbl{line-height:1.1}
-.plbl b{display:block;font-size:11px;color:#d6e2f8}
-.plbl small{display:block;font-size:9px;color:var(--muted)}
-.stepbtn{padding:3px 0;font-size:13px;line-height:1;background:#1b243d;color:var(--cyan);border-radius:5px}
-input[type=range]{width:100%;accent-color:var(--cyan);margin:0;height:16px}
-input[type=number]{width:100%;background:#070a13;border:1px solid #2b3657;color:var(--cyan);border-radius:5px;padding:3px 2px;font-size:11px;font-weight:700;text-align:center}
-.statbox{background:#0a0e1a;border:1px solid var(--bdr);border-radius:6px;padding:5px 7px;font-size:10.5px;color:#b8c7e6;margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.kv{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;text-align:center}
-.kv div{background:#0a0e1a;border:1px solid var(--bdr);border-radius:7px;padding:4px 3px}
-.kv b{display:block;font-size:13px;color:var(--cyan);line-height:1.2}
-/* Responsive Tablet & Phone */
-@media(max-width:1060px){
-  .grid{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .irgrid{grid-template-columns:repeat(4,minmax(0,1fr))}
-  .pid-split{grid-template-columns:1fr}
-}
-@media(max-width:640px){
-  .grid{grid-template-columns:1fr}
-  .top-btns{width:100%}
-  .irgrid{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .prow{grid-template-columns:62px 24px 1fr 24px 60px;gap:4px}
-}
+  *{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,sans-serif}
+  body{background:#0b1020;color:#e6edf7;padding:12px}
+  .top{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;background:#131b31;padding:10px 14px;border-radius:10px;border:1px solid #233054;margin-bottom:12px}
+  .badge{padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;background:#1e2c52;color:#7dd3fc}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:12px}
+  .card{background:#131b31;border:1px solid #233054;border-radius:10px;padding:12px}
+  .card h3{font-size:14px;color:#93c5fd;margin-bottom:10px;border-bottom:1px solid #233054;padding-bottom:6px}
+  .row{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;align-items:center}
+  button{background:#2563eb;color:#fff;border:none;padding:7px 11px;border-radius:7px;font-size:12px;font-weight:600;cursor:pointer}
+  button:hover{background:#1d4ed8}
+  button.red{background:#dc2626} button.red:hover{background:#b91c1c}
+  button.green{background:#059669} button.green:hover{background:#047857}
+  button.sec{background:#28365c} button.sec:hover{background:#354778}
+  input,select{background:#0b1020;color:#e6edf7;border:1px solid #2c3d6b;border-radius:6px;padding:5px 8px;font-size:12px;width:82px}
+  label{font-size:12px;color:#cbd5e1;display:inline-flex;align-items:center;gap:4px}
+  .bars{display:grid;grid-template-columns:repeat(8,1fr);gap:6px;height:86px;align-items:end;margin-top:6px}
+  .bar-wrap{display:flex;flex-direction:column;align-items:center;height:100%;justify-content:flex-end}
+  .bar{width:100%;background:#38bdf8;border-radius:4px 4px 0 0;min-height:2px}
+  .kv{display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;font-size:12px}
+  .kv div{display:flex;justify-content:space-between;padding:2px 0;border-bottom:1px dashed #1e2a4a}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;white-space:pre-wrap;background:#090d1a;padding:8px;border-radius:8px;border:1px solid #1e2a4a;max-height:170px;overflow:auto}
 </style>
 </head>
 <body>
-
-<div class="topbar">
-  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-    <span class="brand">PROJECTX PID TUNER</span>
-    <span id="stPill" class="pill">IDLE</span>
-    <span id="hzPill" class="pill" style="color:var(--muted)">0 Hz</span>
-  </div>
-  <div class="top-btns">
-    <button class="btn-start" onclick="cmd('start')">START AUTO</button>
-    <button class="btn-stop"  onclick="cmd('estop')">E-STOP</button>
+<div class="top">
+  <div><strong>LMS ProjectX</strong> — <span id="stText">IDLE</span> | <span id="statusMsg">Ready</span></div>
+  <div style="display:flex;gap:6px;align-items:center">
+    <span class="badge" id="hzBadge">0 Hz</span>
+    <span class="badge" id="calBadge">IR:-- IMU:--</span>
   </div>
 </div>
 
 <div class="grid">
-
-  <!-- 1. POWER TOGGLES & CALIBRATION -->
   <div class="card">
-    <div>
-      <div class="chdr">
-        <span>POWER TOGGLES &amp; CALIB</span>
-        <button id="lineBtn" class="btn-sec" style="padding:3px 8px;font-size:10px" onclick="toggleLineMode()">WHITE LINE</button>
-      </div>
-      <div class="tgrid">
-        <div class="tbox"><span>IR</span><label class="sw"><input id="t_ir" type="checkbox" checked onchange="sendFlags()"><span class="sl"></span></label></div>
-        <div class="tbox"><span>IMU</span><label class="sw"><input id="t_imu" type="checkbox" checked onchange="sendFlags()"><span class="sl"></span></label></div>
-        <div class="tbox"><span>ENC</span><label class="sw"><input id="t_enc" type="checkbox" checked onchange="sendFlags()"><span class="sl"></span></label></div>
-        <div class="tbox"><span>MTR</span><label class="sw"><input id="t_mtr" type="checkbox" checked onchange="sendFlags()"><span class="sl"></span></label></div>
-        <div class="tbox"><span>LED</span><label class="sw"><input id="t_led" type="checkbox" onchange="sendFlags()"><span class="sl"></span></label></div>
-        <div class="tbox" style="justify-content:center;color:var(--muted);font-size:10px">BTN: P5</div>
-      </div>
-      <div class="row" style="margin-top:6px">
-        <button class="btn-purp" onclick="cmd('cal_imu')">IMU Calib</button>
-        <button class="btn-purp" onclick="cmd('cal_ir')">IR 360&deg;</button>
-        <button class="btn-amb"  onclick="cmd('cal_both')">Calib Both</button>
-      </div>
-      <div class="row">
-        <button class="btn-start" onclick="cmd('run_pid')">RUN PID TEST</button>
-        <button class="btn-sec"   onclick="cmd('estop')">STOP</button>
-      </div>
+    <h3>Drive &amp; Calibration</h3>
+    <div class="row">
+      <button class="green" onclick="sendCmd({action:'run_pid'})">Run PID</button>
+      <button class="red" onclick="sendCmd({action:'estop'})">ESTOP</button>
+      <button class="sec" onclick="sendCmd({action:'center_line'})">Center Line</button>
     </div>
-    <div id="statusMsg" class="statbox" title="Status">Ready. Press START AUTO or GPIO 5.</div>
+    <div class="row">
+      <button onclick="sendCmd({action:'calib_both'})">Calib Both</button>
+      <button class="sec" onclick="sendCmd({action:'calib_ir'})">Calib IR</button>
+      <button class="sec" onclick="sendCmd({action:'calib_imu'})">Calib IMU</button>
+    </div>
+    <div class="row">
+      <button class="sec" onclick="sendCmd({action:'zero_yaw'})">Zero Yaw</button>
+      <button class="sec" onclick="sendCmd({action:'zero_enc'})">Zero Enc</button>
+    </div>
+    <div class="row">
+      <label>Turn° <input id="turnDeg" type="number" value="90" step="5"></label>
+      <button class="sec" onclick="sendCmd({action:'turn',value:num('turnDeg')})">Turn</button>
+      <label>Dist mm <input id="distMm" type="number" value="156" step="5"></label>
+      <button class="sec" onclick="sendCmd({action:'dist',value:num('distMm')})">Move</button>
+    </div>
   </div>
 
-  <!-- 2. LSM6DSO IMU COMPASS & TURN TESTS -->
   <div class="card">
-    <div>
-      <div class="chdr">
-        <span>LSM6DSO IMU COMPASS</span>
-        <span id="imuBadge" class="pill raw">RAW</span>
-      </div>
-      <div class="compwrap">
-        <canvas id="compass" width="180" height="180"></canvas>
-        <div style="text-align:center;min-width:105px">
-          <div class="sub">CONTINUOUS YAW</div>
-          <div id="yawVal" class="bignum">0.0&deg;</div>
-          <div class="sub" style="margin-top:3px">GYRO Z RATE</div>
-          <div id="gzVal" style="font-size:13px;font-weight:700;color:var(--purp)">0.0 dps</div>
-          <button class="btn-sec" style="margin-top:5px;width:100%;padding:4px 6px" onclick="cmd('zero_yaw')">Zero Yaw</button>
-        </div>
-      </div>
-      <div class="row" style="margin-top:6px">
-        <button onclick="cmd('turn',-90)">-90&deg; Left</button>
-        <button onclick="cmd('turn',90)">+90&deg; Right</button>
-        <button class="btn-amb" onclick="cmd('turn',180)">180&deg; Turn</button>
-      </div>
+    <h3>PID &amp; Track Mode</h3>
+    <div class="row">
+      <label>Kp <input id="kp" type="number" step="0.001" value="0.025"></label>
+      <label>Ki <input id="ki" type="number" step="0.001" value="0.000"></label>
+      <label>Kd <input id="kd" type="number" step="0.005" value="0.180"></label>
     </div>
-    <div id="lastTestMsg" class="statbox" title="Last Test">Last Test: --</div>
+    <div class="row">
+      <label>Base <input id="basePwm" type="number" step="5" value="110"></label>
+      <label>Max <input id="maxPwm" type="number" step="5" value="185"></label>
+      <label>Line <select id="lineMode" style="width:92px"><option value="0">WHITE</option><option value="1">BLACK</option></select></label>
+    </div>
+    <div class="row">
+      <button class="green" onclick="applyParams()">Apply PID</button>
+      <button class="sec" onclick="sendCmd({action:'save_nvs'})">Save NVS</button>
+      <button class="sec" onclick="sendCmd({action:'reset_nvs'})">Reset Def</button>
+      <button class="red" onclick="sendCmd({action:'clear_nvs'})">Clear NVS</button>
+    </div>
   </div>
 
-  <!-- 3. ENCODERS & DISTANCE ACCURACY (NOW RIGHT AT THE TOP!) -->
   <div class="card">
-    <div>
-      <div class="chdr">
-        <span>ENCODERS &amp; DISTANCE TEST</span>
-        <button class="btn-sec" style="padding:3px 8px;font-size:10px" onclick="cmd('zero_enc')">Zero Both</button>
-      </div>
-      <div class="kv">
-        <div><span class="sub">LEFT (mm)</span><b id="distL">0.0</b><span id="tkL" class="sub">0 tk</span></div>
-        <div><span class="sub">RIGHT (mm)</span><b id="distR">0.0</b><span id="tkR" class="sub">0 tk</span></div>
-        <div><span class="sub">AVG / DIFF</span><b id="distAvg">0.0</b><span id="distDiff" class="sub">Diff: 0.0</span></div>
-      </div>
-      <div class="row" style="margin-top:6px">
-        <button onclick="cmd('dist',10)">10mm</button>
-        <button onclick="cmd('dist',15)">15mm</button>
-        <button onclick="cmd('dist',20)">20mm</button>
-        <button onclick="cmd('dist',30)">30mm</button>
-      </div>
-      <div class="row">
-        <button class="btn-purp" onclick="cmd('dist',35)">35mm Axle</button>
-        <button class="btn-purp" onclick="cmd('dist',50)">50mm End</button>
-        <button class="btn-amb"  onclick="cmd('dist',100)">100mm</button>
-      </div>
+    <h3>LSRB Maze Solver</h3>
+    <div class="row">
+      <button class="sec" onclick="sendCmd({action:'set_maze_mode',mode:0})">Explore</button>
+      <button class="green" onclick="sendCmd({action:'set_maze_mode',mode:1})">Replay</button>
+      <button class="red" onclick="sendCmd({action:'clear_path',clearFlash:0})">Clear Path</button>
+      <button class="red" onclick="sendCmd({action:'clear_path',clearFlash:1})">Wipe Flash</button>
     </div>
-    <div class="row" style="align-items:center;margin-top:6px">
-      <input id="customDist" type="number" value="200" style="flex:1;padding:5px" placeholder="mm">
-      <button class="btn-sec" style="flex:1.2" onclick="cmd('dist', parseFloat(document.getElementById('customDist').value)||0)">Go Custom mm</button>
+    <div class="kv">
+      <div><span>Mode</span><strong id="mMode">EXPLORE</strong></div>
+      <div><span>Step / Len</span><strong id="mIdx">0 / 0</strong></div>
+      <div><span>Junction</span><strong id="mJunc">-</strong></div>
+      <div><span>Move</span><strong id="mMove">-</strong></div>
     </div>
+    <div style="margin-top:8px;font-size:12px">Raw: <span id="pRaw" class="mono" style="padding:2px 6px">-</span></div>
+    <div style="margin-top:4px;font-size:12px">Solved: <span id="pSolved" class="mono" style="padding:2px 6px">-</span></div>
   </div>
 
-  <!-- 4. 8-CH IR ARRAY (1 SINGLE ROW ON DESKTOP) -->
-  <div class="card full">
-    <div class="chdr" style="margin-bottom:2px">
-      <span>POLOLU QTRX-8RC (LIVE WAVEFORMS)</span>
-      <div>
-        <span style="font-size:11px;margin-right:6px">Pos: <b id="irPos" style="color:var(--cyan)">3500</b> | Err: <b id="irErr" style="color:var(--purp)">0</b></span>
-        <span id="irBadge" class="pill raw">RAW</span>
-      </div>
+  <div class="card">
+    <h3>Telemetry &amp; Subsystems</h3>
+    <div class="row">
+      <label><input type="checkbox" id="fIr" onchange="applyFlags()"> IR</label>
+      <label><input type="checkbox" id="fImu" onchange="applyFlags()"> IMU</label>
+      <label><input type="checkbox" id="fEnc" onchange="applyFlags()"> Enc</label>
+      <label><input type="checkbox" id="fMotor" onchange="applyFlags()"> Motor</label>
+      <label><input type="checkbox" id="fLed" onchange="applyFlags()"> LED</label>
     </div>
-    <div class="posbar"><div id="posDot" class="posdot"></div></div>
-    <div id="irGrid" class="irgrid"></div>
+    <div class="kv">
+      <div><span>Pos / Err</span><strong id="tPos">3500 / 0</strong></div>
+      <div><span>Yaw / GyroZ</span><strong id="tYaw">0.0° / 0.0</strong></div>
+      <div><span>DistAvg</span><strong id="tDist">0.0 mm</strong></div>
+      <div><span>VelAvg</span><strong id="tVel">0.0 mm/s</strong></div>
+      <div><span>PWM L/R</span><strong id="tPwm">0 / 0</strong></div>
+      <div><span>P / I / D</span><strong id="tPid">0 / 0 / 0</strong></div>
+    </div>
+    <div class="bars" id="irBars"></div>
   </div>
+</div>
 
-  <!-- 5. 2-PANE COMPACT PID TUNING, LIVE MOTOR OUTPUT & FLASH -->
-  <div class="card full">
-    <div class="chdr">
-      <span>PID TUNING &amp; LIVE MOTOR OUTPUT</span>
-      <span id="nvsBadge" class="pill">CODE DEFAULTS</span>
-    </div>
-
-    <div class="pid-split">
-      <!-- Left Pane: Speed, Motor Bars, Error Graph, Flash Buttons -->
-      <div>
-        <div class="kv">
-          <div><span class="sub">SPEED (mm/s)</span><b id="velMM">0.0</b></div>
-          <div><span class="sub">SPEED (cm/s)</span><b id="velCM">0.0</b></div>
-          <div><span class="sub">L / R PWM</span><b id="pwmTxt">0 / 0</b></div>
-        </div>
-        <div class="mbar-wrap">
-          <div class="sub" style="display:flex;justify-content:space-between"><span>Left Motor</span><span id="pwmL">0</span></div>
-          <div class="mbar-bg"><div class="mbar-mid"></div><div id="barL" class="mbar-fill"></div></div>
-        </div>
-        <div class="mbar-wrap">
-          <div class="sub" style="display:flex;justify-content:space-between"><span>Right Motor</span><span id="pwmR">0</span></div>
-          <div class="mbar-bg"><div class="mbar-mid"></div><div id="barR" class="mbar-fill"></div></div>
-        </div>
-        <div class="wavebox">
-          <div class="wavehdr">
-            <span>LINE ERROR (&plusmn;3500)</span>
-            <span id="pidTerms" style="color:var(--cyan)">P:0.0 I:0.0 D:0.0</span>
-          </div>
-          <canvas id="errChart" width="360" height="50"></canvas>
-        </div>
-        <div class="row" style="margin-top:6px">
-          <button class="btn-start"  onclick="cmd('save_nvs')">Save Flash</button>
-          <button class="btn-sec"    onclick="cmd('reset_nvs')">Reset Defaults</button>
-          <button class="btn-danger" onclick="clearFlash()">Clear Flash</button>
-        </div>
-      </div>
-
-      <!-- Right Pane: 5 Single-Line Compact PID Sliders -->
-      <div class="pidlist">
-        <div class="prow">
-          <div class="plbl"><b>Base PWM</b><small>def: 115</small></div>
-          <button class="stepbtn" onclick="nudge('base',-5,0)">&minus;</button>
-          <input id="s_base" type="range" min="40" max="240" step="1" value="115" oninput="syncP('base',this.value)">
-          <button class="stepbtn" onclick="nudge('base',5,0)">+</button>
-          <input id="n_base" type="number" min="40" max="240" step="1" value="115" onchange="syncP('base',this.value)">
-        </div>
-
-        <div class="prow">
-          <div class="plbl"><b>Max PWM</b><small>def: 190</small></div>
-          <button class="stepbtn" onclick="nudge('max',-5,0)">&minus;</button>
-          <input id="s_max" type="range" min="80" max="255" step="1" value="190" oninput="syncP('max',this.value)">
-          <button class="stepbtn" onclick="nudge('max',5,0)">+</button>
-          <input id="n_max" type="number" min="80" max="255" step="1" value="190" onchange="syncP('max',this.value)">
-        </div>
-
-        <div class="prow">
-          <div class="plbl"><b>Kp</b><small>def: 0.025</small></div>
-          <button class="stepbtn" onclick="nudge('kp',-0.002,3)">&minus;</button>
-          <input id="s_kp" type="range" min="0" max="0.15" step="0.001" value="0.025" oninput="syncP('kp',this.value)">
-          <button class="stepbtn" onclick="nudge('kp',0.002,3)">+</button>
-          <input id="n_kp" type="number" min="0" max="0.15" step="0.001" value="0.025" onchange="syncP('kp',this.value)">
-        </div>
-
-        <div class="prow">
-          <div class="plbl"><b>Ki</b><small>def: 0.0000</small></div>
-          <button class="stepbtn" onclick="nudge('ki',-0.0005,4)">&minus;</button>
-          <input id="s_ki" type="range" min="0" max="0.05" step="0.0005" value="0.0000" oninput="syncP('ki',this.value)">
-          <button class="stepbtn" onclick="nudge('ki',0.0005,4)">+</button>
-          <input id="n_ki" type="number" min="0" max="0.05" step="0.0005" value="0.0000" onchange="syncP('ki',this.value)">
-        </div>
-
-        <div class="prow">
-          <div class="plbl"><b>Kd</b><small>def: 0.180</small></div>
-          <button class="stepbtn" onclick="nudge('kd',-0.01,3)">&minus;</button>
-          <input id="s_kd" type="range" min="0" max="1.2" step="0.005" value="0.180" oninput="syncP('kd',this.value)">
-          <button class="stepbtn" onclick="nudge('kd',0.01,3)">+</button>
-          <input id="n_kd" type="number" min="0" max="1.2" step="0.005" value="0.180" onchange="syncP('kd',this.value)">
-        </div>
-      </div>
-    </div>
-  </div>
-
+<div class="card" style="margin-top:12px">
+  <h3>Event Log <button class="sec" style="float:right;padding:3px 8px" onclick="clearLogs()">Clear</button></h3>
+  <div class="mono" id="logBox"></div>
 </div>
 
 <script>
-const $ = id => document.getElementById(id);
-const PINS = [23,19,18,17,16,13,4,15];
-const STATES = ['IDLE','CALIB_IMU','CALIB_IR','PID_RUN','TURN_TEST','DIST_TEST','E-STOP'];
-const HIST_LEN = 40;
-const irHist = Array.from({length:8}, () => Array(HIST_LEN).fill(0));
-const errHist = Array(60).fill(0);
-
+const STATES = [
+  "IDLE","CALIB_IMU","CALIB_IR","PID_RUN","CENTER_LINE",
+  "PID_RECOVER_TURN","PID_RECOVER_MOVE","JUNC_ADVANCE","JUNC_WAIT",
+  "JUNC_TURN","TURN_TEST","DIST_TEST","ESTOP"
+];
+let dirtyParams = false;
 let lastParamRev = -1;
-let lineMode = 0;
-let pTimer = null;
 
-// Build 8 individual compact IR line graph tiles
-const irGrid = $('irGrid');
-PINS.forEach((p, i) => {
-  irGrid.innerHTML += `<div class="irtile">
-    <div class="irtop"><span>S${i}(P${p})</span><b id="irv${i}" style="color:var(--cyan)">0</b></div>
-    <canvas class="irc" id="irc${i}" width="120" height="36"></canvas>
-    <div class="irsub" id="irm${i}">0 / 2500</div>
-  </div>`;
+const barsEl = document.getElementById("irBars");
+for (let i=0;i<8;i++){
+  barsEl.innerHTML += `<div class="bar-wrap"><div class="bar" id="b${i}"></div><span style="font-size:10px">${i}</span></div>`;
+}
+["kp","ki","kd","basePwm","maxPwm","lineMode"].forEach(id=>{
+  document.getElementById(id).addEventListener("input", ()=>dirtyParams=true);
+  document.getElementById(id).addEventListener("change", ()=>dirtyParams=true);
 });
 
-function cmd(c, v=0) {
-  fetch(`/api/cmd?c=${c}&v=${v}`).catch(()=>{});
+function num(id){ return parseFloat(document.getElementById(id).value) || 0; }
+async function sendCmd(obj){
+  await fetch("/cmd",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(obj)});
+}
+async function clearLogs(){
+  await fetch("/logs/clear",{method:"POST"});
+}
+function applyParams(){
+  dirtyParams = false;
+  sendCmd({
+    action:"set_params",
+    kp:num("kp"), ki:num("ki"), kd:num("kd"),
+    basePwm:num("basePwm"), maxPwm:num("maxPwm"), lineMode:num("lineMode")
+  });
+}
+function applyFlags(){
+  sendCmd({
+    action:"set_flags",
+    ir:document.getElementById("fIr").checked,
+    imu:document.getElementById("fImu").checked,
+    enc:document.getElementById("fEnc").checked,
+    motor:document.getElementById("fMotor").checked,
+    led:document.getElementById("fLed").checked
+  });
 }
 
-function clearFlash() {
-  if (confirm('Erase all saved NVS Flash parameters and restore code defaults?')) {
-    cmd('clear_nvs');
-  }
-}
+async function poll(){
+  try{
+    const r = await fetch("/state",{cache:"no-store"});
+    if(!r.ok) return;
+    const d = await r.json();
+    document.getElementById("stText").textContent = STATES[d.state] || d.state;
+    document.getElementById("statusMsg").textContent = d.status || "";
+    document.getElementById("hzBadge").textContent = (d.loopHz||0) + " Hz";
+    document.getElementById("calBadge").textContent = `IR:${d.irCal?"OK":"NO"} IMU:${d.imuCal?"OK":"NO"}`;
 
-function sendFlags() {
-  const q = `ir=${$('t_ir').checked?1:0}&imu=${$('t_imu').checked?1:0}&enc=${$('t_enc').checked?1:0}&mtr=${$('t_mtr').checked?1:0}&led=${$('t_led').checked?1:0}`;
-  fetch('/api/flags?' + q).catch(()=>{});
-}
-
-function toggleLineMode() {
-  lineMode = lineMode ? 0 : 1;
-  pushParams();
-}
-
-function setParamUI(p) {
-  $('s_base').value = $('n_base').value = p.base;
-  $('s_max').value  = $('n_max').value  = p.max;
-  $('s_kp').value   = $('n_kp').value   = Number(p.kp).toFixed(3);
-  $('s_ki').value   = $('n_ki').value   = Number(p.ki).toFixed(4);
-  $('s_kd').value   = $('n_kd').value   = Number(p.kd).toFixed(3);
-}
-
-function syncP(k, val) {
-  const s = $('s_' + k), n = $('n_' + k);
-  let v = parseFloat(val);
-  if (isNaN(v)) return;
-  v = Math.max(parseFloat(s.min), Math.min(parseFloat(s.max), v));
-  s.value = v;
-  if (document.activeElement !== n) {
-    n.value = (k === 'ki') ? v.toFixed(4) : ((k === 'kp' || k === 'kd') ? v.toFixed(3) : Math.round(v));
-  }
-  clearTimeout(pTimer);
-  pTimer = setTimeout(pushParams, 50);
-}
-
-function nudge(k, delta, decimals) {
-  const s = $('s_' + k), n = $('n_' + k);
-  let v = parseFloat(n.value || s.value) + delta;
-  v = Math.max(parseFloat(s.min), Math.min(parseFloat(s.max), v));
-  const formatted = decimals > 0 ? v.toFixed(decimals) : Math.round(v);
-  s.value = formatted;
-  n.value = formatted;
-  pushParams();
-}
-
-function pushParams() {
-  const q = `kp=${$('n_kp').value}&ki=${$('n_ki').value}&kd=${$('n_kd').value}&base=${$('n_base').value}&max=${$('n_max').value}&lm=${lineMode}`;
-  fetch('/api/params?' + q).catch(()=>{});
-}
-
-function drawCompass(yaw) {
-  const c = $('compass'), ctx = c.getContext('2d');
-  const cx = 90, cy = 90, r = 74;
-  ctx.clearRect(0, 0, 180, 180);
-
-  ctx.strokeStyle = '#253152'; ctx.lineWidth = 3;
-  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.stroke();
-
-  for (let a = 0; a < 360; a += 15) {
-    const rad = (a - 90) * Math.PI / 180;
-    const len = (a % 90 === 0) ? 10 : (a % 45 === 0 ? 7 : 4);
-    ctx.strokeStyle = (a % 90 === 0) ? '#00e5ff' : '#3a486e';
-    ctx.lineWidth = (a % 90 === 0) ? 2 : 1;
-    ctx.beginPath();
-    ctx.moveTo(cx + (r - len)*Math.cos(rad), cy + (r - len)*Math.sin(rad));
-    ctx.lineTo(cx + r*Math.cos(rad), cy + r*Math.sin(rad));
-    ctx.stroke();
-  }
-
-  ctx.fillStyle = '#c9d6f0'; ctx.font = 'bold 12px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText('0°', cx, cy - r + 20);
-  ctx.fillText('+90°', cx + r - 23, cy);
-  ctx.fillText('-90°', cx - r + 23, cy);
-  ctx.fillText('±180°', cx, cy + r - 20);
-
-  const nRad = (yaw - 90) * Math.PI / 180;
-  ctx.strokeStyle = '#ff3b5c'; ctx.lineWidth = 3.5;
-  ctx.beginPath();
-  ctx.moveTo(cx - 16*Math.cos(nRad), cy - 16*Math.sin(nRad));
-  ctx.lineTo(cx + (r - 22)*Math.cos(nRad), cy + (r - 22)*Math.sin(nRad));
-  ctx.stroke();
-
-  ctx.fillStyle = '#00e5ff';
-  ctx.beginPath(); ctx.arc(cx + (r - 22)*Math.cos(nRad), cy + (r - 22)*Math.sin(nRad), 4.5, 0, Math.PI*2); ctx.fill();
-  ctx.fillStyle = '#fff';
-  ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI*2); ctx.fill();
-}
-
-function drawSpark(id, arr, maxY, color, midZero=false) {
-  const c = $(id), ctx = c.getContext('2d');
-  const w = c.width, h = c.height;
-  ctx.clearRect(0, 0, w, h);
-
-  ctx.strokeStyle = '#253152'; ctx.lineWidth = 1;
-  ctx.setLineDash([4, 4]);
-  ctx.beginPath();
-  ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2);
-  ctx.stroke();
-  ctx.setLineDash([]);
-
-  if (midZero) {
-    ctx.fillStyle = '#55648a'; ctx.font = '9px monospace';
-    ctx.fillText('+3500', 4, 9);
-    ctx.fillText('0', 4, h/2 - 2);
-    ctx.fillText('-3500', 4, h - 2);
-  }
-
-  ctx.strokeStyle = color; ctx.lineWidth = 2;
-  ctx.beginPath();
-  for (let i = 0; i < arr.length; i++) {
-    const x = (i / (arr.length - 1)) * w;
-    let norm = midZero ? (0.5 - (arr[i] / (2 * maxY))) : (1 - (arr[i] / maxY));
-    norm = Math.max(0.06, Math.min(0.94, norm));
-    const y = norm * h;
-    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-  }
-  ctx.stroke();
-}
-
-function setMotorBar(id, pwm) {
-  const el = $(id);
-  const pct = Math.min(50, Math.abs(pwm) * 50 / 255);
-  if (pwm >= 0) {
-    el.style.left = '50%'; el.style.width = pct + '%'; el.style.background = '#00e5ff';
-  } else {
-    el.style.left = (50 - pct) + '%'; el.style.width = pct + '%'; el.style.background = '#ff3b5c';
-  }
-}
-
-function poll() {
-  fetch('/api/state').then(r => r.json()).then(d => {
-    const sp = $('stPill');
-    sp.textContent = STATES[d.st] || 'IDLE';
-    sp.className = 'pill ' + (d.st === 6 ? 'err' : (d.st === 3 ? 'cal' : ''));
-    $('hzPill').textContent = d.hz + ' Hz';
-    $('statusMsg').textContent = d.msg;
-    $('lastTestMsg').textContent = d.tmsg || 'Last Test: --';
-
-    const irB = $('irBadge');
-    irB.textContent = d.irc ? 'CALIBRATED' : 'RAW';
-    irB.className = 'pill ' + (d.irc ? 'cal' : 'raw');
-
-    const imuB = $('imuBadge');
-    imuB.textContent = !d.imuf ? 'NOT FOUND' : (d.imuc ? 'CALIBRATED' : 'RAW');
-    imuB.className = 'pill ' + (!d.imuf ? 'err' : (d.imuc ? 'cal' : 'raw'));
-
-    const nvsB = $('nvsBadge');
-    nvsB.textContent = d.nvs ? 'FLASH SAVED' : 'CODE DEFAULTS';
-    nvsB.className = 'pill ' + (d.nvs ? 'cal' : '');
-
-    $('t_ir').checked = !!d.fl[0];
-    $('t_imu').checked = !!d.fl[1];
-    $('t_enc').checked = !!d.fl[2];
-    $('t_mtr').checked = !!d.fl[3];
-    $('t_led').checked = !!d.fl[4];
-    lineMode = d.p.lm;
-    $('lineBtn').textContent = lineMode ? 'BLACK LINE' : 'WHITE LINE';
-
-    if (d.prev !== lastParamRev) {
-      lastParamRev = d.prev;
-      setParamUI(d.p);
+    if(!dirtyParams && d.paramRev !== lastParamRev && d.params){
+      lastParamRev = d.paramRev;
+      document.getElementById("kp").value = d.params.kp;
+      document.getElementById("ki").value = d.params.ki;
+      document.getElementById("kd").value = d.params.kd;
+      document.getElementById("basePwm").value = d.params.basePwm;
+      document.getElementById("maxPwm").value = d.params.maxPwm;
+      document.getElementById("lineMode").value = d.params.lineMode;
     }
 
-    $('irPos').textContent = d.pos;
-    $('irErr').textContent = (d.err >= 0 ? '+' : '') + d.err;
-    $('posDot').style.left = (d.pos * 100 / 7000) + '%';
-    const irMaxY = d.irc ? 1000 : 2500;
-    const irCol = d.irc ? '#00e5ff' : '#ffb300';
-    for (let i = 0; i < 8; i++) {
-      irHist[i].push(d.ir[i]); irHist[i].shift();
-      $('irv' + i).textContent = d.ir[i];
-      $('irm' + i).textContent = `${d.imn[i]} / ${d.imx[i]}`;
-      drawSpark('irc' + i, irHist[i], irMaxY, irCol, false);
+    if(d.flags){
+      document.getElementById("fIr").checked = d.flags.ir;
+      document.getElementById("fImu").checked = d.flags.imu;
+      document.getElementById("fEnc").checked = d.flags.enc;
+      document.getElementById("fMotor").checked = d.flags.motor;
+      document.getElementById("fLed").checked = d.flags.led;
     }
 
-    $('yawVal').textContent = (d.yaw >= 0 ? '+' : '') + d.yaw.toFixed(1) + '°';
-    $('gzVal').textContent  = (d.gz >= 0 ? '+' : '') + d.gz.toFixed(1) + ' dps';
-    drawCompass(d.yaw);
+    document.getElementById("mMode").textContent = d.mazeMode===1 ? "REPLAY" : "EXPLORE";
+    document.getElementById("mIdx").textContent = `${d.replayIdx||0} / ${d.pathLen||0}`;
+    document.getElementById("mJunc").textContent = `${d.juncType||"-"} (${d.juncPhase||"-"})`;
+    document.getElementById("mMove").textContent = d.juncMove || "-";
+    document.getElementById("pRaw").textContent = d.pathRaw || "-";
+    document.getElementById("pSolved").textContent = d.pathSolved || "-";
 
-    $('velMM').textContent = d.vavg.toFixed(1);
-    $('velCM').textContent = (d.vavg / 10).toFixed(1);
-    $('pwmTxt').textContent = `${d.pwml} / ${d.pwmr}`;
-    $('pwmL').textContent = d.pwml;
-    $('pwmR').textContent = d.pwmr;
-    setMotorBar('barL', d.pwml); setMotorBar('barR', d.pwmr);
-    $('pidTerms').textContent = `P:${d.pt.toFixed(1)} I:${d.it.toFixed(1)} D:${d.dt.toFixed(1)}`;
+    document.getElementById("tPos").textContent = `${d.irPos} / ${d.irErr}`;
+    document.getElementById("tYaw").textContent = `${Number(d.yaw).toFixed(1)}° / ${Number(d.gyroZ).toFixed(1)}`;
+    document.getElementById("tDist").textContent = `${Number(d.distAvg).toFixed(1)} mm`;
+    document.getElementById("tVel").textContent = `${Number(d.velAvg).toFixed(1)} mm/s`;
+    document.getElementById("tPwm").textContent = `${d.pwmL} / ${d.pwmR}`;
+    document.getElementById("tPid").textContent = `${Number(d.p).toFixed(1)} / ${Number(d.i).toFixed(1)} / ${Number(d.d).toFixed(1)}`;
 
-    errHist.push(d.err); errHist.shift();
-    drawSpark('errChart', errHist, 3500, '#9b7bff', true);
-
-    $('distL').textContent = d.dl.toFixed(1);
-    $('distR').textContent = d.dr.toFixed(1);
-    $('distAvg').textContent = d.da.toFixed(1);
-    $('tkL').textContent = d.el + ' tk';
-    $('tkR').textContent = d.er + ' tk';
-    const diff = d.dl - d.dr;
-    $('distDiff').textContent = 'Diff: ' + (diff >= 0 ? '+' : '') + diff.toFixed(1);
-  }).catch(()=>{});
+    if(Array.isArray(d.ir)){
+      for(let i=0;i<8;i++){
+        let pct = d.irCal ? Math.min(100, Math.max(2, d.ir[i]/10)) : Math.min(100, Math.max(2, d.ir[i]/25));
+        document.getElementById("b"+i).style.height = pct + "%";
+      }
+    }
+    const logBox = document.getElementById("logBox");
+    if(logBox.textContent !== (d.logs||"")) logBox.textContent = d.logs || "";
+  }catch(e){}
 }
-
-drawCompass(0);
-drawSpark('errChart', errHist, 3500, '#9b7bff', true);
-setInterval(poll, 120);
+setInterval(poll, 160);
 poll();
 </script>
 </body>
 </html>
 )rawliteral";
-
-static void handleRoot() {
-    _dashServer.send_P(200, "text/html", DASH_HTML);
-}
-
-static void handleState() {
-    TelemetryData t;
-    dashboardGetTelemetry(t);
-    snprintf(_jsonBuf, sizeof(_jsonBuf),
-        "{\"st\":%u,\"hz\":%u,\"irc\":%d,\"imuc\":%d,\"imuf\":%d,\"nvs\":%d,\"prev\":%u,"
-        "\"ir\":[%u,%u,%u,%u,%u,%u,%u,%u],"
-        "\"imn\":[%u,%u,%u,%u,%u,%u,%u,%u],"
-        "\"imx\":[%u,%u,%u,%u,%u,%u,%u,%u],"
-        "\"pos\":%u,\"err\":%d,\"yaw\":%.2f,\"gz\":%.2f,"
-        "\"el\":%ld,\"er\":%ld,\"dl\":%.2f,\"dr\":%.2f,\"da\":%.2f,\"vavg\":%.1f,"
-        "\"pwml\":%d,\"pwmr\":%d,\"pt\":%.2f,\"it\":%.2f,\"dt\":%.2f,"
-        "\"fl\":[%d,%d,%d,%d,%d],"
-        "\"p\":{\"kp\":%.4f,\"ki\":%.5f,\"kd\":%.4f,\"base\":%d,\"max\":%d,\"lm\":%u},"
-        "\"msg\":\"%s\",\"tmsg\":\"%s\"}",
-        t.state, t.loopHz,
-        t.irCalibrated ? 1 : 0, t.imuCalibrated ? 1 : 0, t.imuFound ? 1 : 0,
-        t.nvsSaved ? 1 : 0, t.paramRev,
-        t.irVal[0], t.irVal[1], t.irVal[2], t.irVal[3], t.irVal[4], t.irVal[5], t.irVal[6], t.irVal[7],
-        t.irMin[0], t.irMin[1], t.irMin[2], t.irMin[3], t.irMin[4], t.irMin[5], t.irMin[6], t.irMin[7],
-        t.irMax[0], t.irMax[1], t.irMax[2], t.irMax[3], t.irMax[4], t.irMax[5], t.irMax[6], t.irMax[7],
-        t.irPos, t.irErr, t.yawDeg, t.gyroZ,
-        (long)t.encL, (long)t.encR, t.distL, t.distR, t.distAvg, t.velAvg,
-        t.pwmL, t.pwmR, t.pTerm, t.iTerm, t.dTerm,
-        t.flags.irOn?1:0, t.flags.imuOn?1:0, t.flags.encOn?1:0, t.flags.motorOn?1:0, t.flags.ledOn?1:0,
-        t.params.kp, t.params.ki, t.params.kd, t.params.basePwm, t.params.maxPwm, t.params.lineMode,
-        t.statusMsg, t.lastTestMsg
-    );
-    _dashServer.send(200, "application/json", _jsonBuf);
-}
-
-static void handleCmd() {
-    String c = _dashServer.arg("c");
-    float  v = _dashServer.hasArg("v") ? _dashServer.arg("v").toFloat() : 0.0f;
-    BotCommand cmd = {};
-    cmd.value = v;
-
-    if      (c == "start")     cmd.type = CMD_START_AUTO;
-    else if (c == "run_pid")   cmd.type = CMD_RUN_PID;
-    else if (c == "estop")     cmd.type = CMD_ESTOP;
-    else if (c == "cal_imu")   cmd.type = CMD_CALIB_IMU;
-    else if (c == "cal_ir")    cmd.type = CMD_CALIB_IR;
-    else if (c == "cal_both")  cmd.type = CMD_CALIB_BOTH;
-    else if (c == "zero_yaw")  cmd.type = CMD_ZERO_YAW;
-    else if (c == "zero_enc")  cmd.type = CMD_ZERO_ENC;
-    else if (c == "turn")      cmd.type = CMD_TURN;
-    else if (c == "dist")      cmd.type = CMD_DIST;
-    else if (c == "save_nvs")  cmd.type = CMD_SAVE_NVS;
-    else if (c == "reset_nvs") cmd.type = CMD_RESET_NVS;
-    else if (c == "clear_nvs") cmd.type = CMD_CLEAR_NVS;
-
-    if (cmd.type != CMD_NONE) dashboardPushCommand(cmd);
-    _dashServer.send(200, "text/plain", "OK");
-}
-
-static void handleFlags() {
-    BotCommand cmd = {};
-    cmd.type = CMD_SET_FLAGS;
-    cmd.flags.irOn    = _dashServer.arg("ir").toInt() != 0;
-    cmd.flags.imuOn   = _dashServer.arg("imu").toInt() != 0;
-    cmd.flags.encOn   = _dashServer.arg("enc").toInt() != 0;
-    cmd.flags.motorOn = _dashServer.arg("mtr").toInt() != 0;
-    cmd.flags.ledOn   = _dashServer.arg("led").toInt() != 0;
-    dashboardPushCommand(cmd);
-    _dashServer.send(200, "text/plain", "OK");
-}
-
-static void handleParams() {
-    BotCommand cmd = {};
-    cmd.type = CMD_SET_PARAMS;
-    cmd.params.kp       = _dashServer.arg("kp").toFloat();
-    cmd.params.ki       = _dashServer.arg("ki").toFloat();
-    cmd.params.kd       = _dashServer.arg("kd").toFloat();
-    cmd.params.basePwm  = (int16_t)_dashServer.arg("base").toInt();
-    cmd.params.maxPwm   = (int16_t)_dashServer.arg("max").toInt();
-    cmd.params.lineMode = (uint8_t)_dashServer.arg("lm").toInt();
-    dashboardPushCommand(cmd);
-    _dashServer.send(200, "text/plain", "OK");
-}
-
-static void dashboardTask(void *pv) {
-    for (;;) {
-        _dashServer.handleClient();
-        vTaskDelay(pdMS_TO_TICKS(5));
+        _server.send(200, "text/html", HTML);
     }
-}
-
-inline void dashboardBegin() {
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
-
-    _dashServer.on("/",           handleRoot);
-    _dashServer.on("/api/state",  handleState);
-    _dashServer.on("/api/cmd",    handleCmd);
-    _dashServer.on("/api/flags",  handleFlags);
-    _dashServer.on("/api/params", handleParams);
-    _dashServer.begin();
-
-    xTaskCreatePinnedToCore(dashboardTask, "DashTask", 8192, nullptr, 1, nullptr, 0);
-
-    Serial.printf("Dashboard ON -> http://%s (SSID: %s | PASS: %s)\n",
-                  WiFi.softAPIP().toString().c_str(), WIFI_AP_SSID, WIFI_AP_PASS);
-}
 #endif
+};
